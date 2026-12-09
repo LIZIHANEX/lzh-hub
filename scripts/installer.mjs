@@ -194,10 +194,19 @@ function mergeWorkbuddyMcp({ mcpJsonPath, nodeExec, runtimeMcpPath, sharedMountP
     doc.mcpServers = {};
   }
   const fmt = (p) => (usePosixPath ? String(p).replace(/\\/g, '/') : p);
+  const prevEntry = doc.mcpServers['lzh-hub'];
+  const prevEntryObj =
+    prevEntry && typeof prevEntry === 'object' && !Array.isArray(prevEntry) ? prevEntry : {};
+  const prevEnv =
+    prevEntryObj.env && typeof prevEntryObj.env === 'object' && !Array.isArray(prevEntryObj.env)
+      ? prevEntryObj.env
+      : {};
   doc.mcpServers['lzh-hub'] = {
+    ...prevEntryObj,
     command: fmt(nodeExec),
     args: [fmt(runtimeMcpPath)],
     env: {
+      ...prevEnv,
       LZH_HUB_MOUNT_PATH: fmt(sharedMountPath),
     },
   };
@@ -278,6 +287,9 @@ export function runInstall(options = {}) {
       deployPluginToAntigravity(host.targetDir);
       deployedHosts.push({ host: host.id, target: host.targetDir, mode: host.mode });
     } else {
+      if (fs.existsSync(host.targetDir)) {
+        fs.rmSync(host.targetDir, { recursive: true, force: true });
+      }
       copyDirRecursive(path.join(PLAYER_ROOT, 'skills', 'lzh-hub'), host.targetDir);
       const entry = { host: host.id, target: host.targetDir, mode: host.mode };
       if (host.mcpJsonPath) {
