@@ -8,8 +8,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
+
+const execFileAsync = promisify(execFile);
 
 export const PLAYER_VERSION = '0.0.1';
 const SERVER_NAME = 'lzh-hub-mcp';
@@ -705,7 +708,7 @@ function createFetchRemoteProvider(repo, branch) {
       const res = await fetch(url, {
         method: 'GET',
         headers,
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(15000),
       });
       if (allowNotFound && res.status === 404) {
         return { notFound: true, status: 404, data: null };
@@ -896,12 +899,12 @@ function createRemoteProvider(ctx) {
     async getHeadShortSha() {
       if (useFetchFallback) return fetchProvider.getHeadShortSha();
       try {
-        const headRaw = execFileSync(
+        const { stdout } = await execFileAsync(
           'gh',
           ['api', `repos/${repo}/commits/${encodeURIComponent(branch)}`, '--jq', '.sha'],
-          { encoding: 'utf8', timeout: 8000, stdio: ['ignore', 'pipe', 'pipe'] }
-        ).trim();
-        return headRaw.slice(0, 8);
+          { encoding: 'utf8', timeout: 15000, maxBuffer: 4 * 1024 * 1024 }
+        );
+        return stdout.trim().slice(0, 8);
       } catch (err) {
         if (isGhUnavailableError(err)) {
           useFetchFallback = true;
@@ -914,10 +917,10 @@ function createRemoteProvider(ctx) {
       if (useFetchFallback) return fetchProvider.readFileText(relPath);
       const encoded = encodeRepoPath(relPath);
       try {
-        const raw = execFileSync(
+        const { stdout: raw } = await execFileAsync(
           'gh',
           ['api', `repos/${repo}/contents/${encoded}?ref=${encodeURIComponent(branch)}`],
-          { encoding: 'utf8', timeout: 8000, stdio: ['ignore', 'pipe', 'pipe'] }
+          { encoding: 'utf8', timeout: 15000, maxBuffer: 10 * 1024 * 1024 }
         );
         const parsed = JSON.parse(raw);
         if (parsed && parsed.encoding === 'base64' && typeof parsed.content === 'string') {
@@ -943,10 +946,10 @@ function createRemoteProvider(ctx) {
       if (useFetchFallback) return fetchProvider.listDir(relPath);
       const encoded = encodeRepoPath(relPath);
       try {
-        const raw = execFileSync(
+        const { stdout: raw } = await execFileAsync(
           'gh',
           ['api', `repos/${repo}/contents/${encoded}?ref=${encodeURIComponent(branch)}`],
-          { encoding: 'utf8', timeout: 8000, stdio: ['ignore', 'pipe', 'pipe'] }
+          { encoding: 'utf8', timeout: 15000, maxBuffer: 10 * 1024 * 1024 }
         );
         const parsed = JSON.parse(raw);
         if (!Array.isArray(parsed)) return [];
@@ -968,10 +971,10 @@ function createRemoteProvider(ctx) {
     async listTree() {
       if (useFetchFallback) return fetchProvider.listTree();
       try {
-        const raw = execFileSync(
+        const { stdout: raw } = await execFileAsync(
           'gh',
           ['api', `repos/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`],
-          { encoding: 'utf8', timeout: 12000, stdio: ['ignore', 'pipe', 'pipe'] }
+          { encoding: 'utf8', timeout: 15000, maxBuffer: 10 * 1024 * 1024 }
         );
         const parsed = JSON.parse(raw);
         const tree = Array.isArray(parsed?.tree) ? parsed.tree : [];
@@ -1073,8 +1076,8 @@ async function bootstrapFromRemote(ctx, remote, remoteIndexRes, remoteIndex, rem
     candidates.push({ relPath, localTarget });
   }
 
-  // Bounded concurrency (4) for fast cold bootstrap on remote REST APIs
-  const concurrency = remote.transport === 'fetch' ? 4 : 1;
+  // Bounded concurrency for fast cold bootstrap without saturating proxy/CLI pools
+  const concurrency = remote.isMock ? 1 : remote.transport === 'fetch' ? 6 : 4;
   let cursor = 0;
   async function worker() {
     while (cursor < candidates.length) {
