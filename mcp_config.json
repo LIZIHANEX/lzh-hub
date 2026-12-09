@@ -1,0 +1,45 @@
+{
+  "mcpServers": {
+    "lzh-hub": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/mcp/lzh-hub-mcp.mjs"
+      ],
+      "tools": {
+        "pull_latest": {
+          "eager": false
+        },
+        "read_active_card": {
+          "eager": true
+        },
+        "list_cards": {
+          "eager": false
+        },
+        "switch_card": {
+          "eager": false
+        },
+        "append_timeline": {
+          "eager": false
+        },
+        "migrate_from_starter": {
+          "eager": false
+        },
+        "run_exam_check": {
+          "eager": false
+        },
+        "update_handoff": {
+          "eager": false
+        },
+        "create_card": {
+          "eager": false
+        },
+        "stage_distill": {
+          "eager": false
+        },
+        "promote_staging": {
+          "eager": false
+        }
+      }
+    }
+  }
+}

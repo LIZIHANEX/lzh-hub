@@ -1,0 +1,28 @@
+{
+  "schema_version": "lzh-models/0.0.1",
+  "version": "0.0.1",
+  "min_player_version": "0.0.1",
+  "primary_model": "待配置（未跑 100 分独立考卷前一律标「待考暂定」）",
+  "advisor_mode": {
+    "enabled": true,
+    "description": "高频执行模型负责日常开发与测试；仅在架构拍板、连败 2 次卡住破局、高危冲突裁决与 100 分考卷独立裁判 4 类关键节点按需召唤强推理 Advisor 会诊，交接精简摘要控制额度。"
+  },
+  "division_of_labor": {
+    "heavy_reasoning": "待考暂定（建议强推理旗舰模型）",
+    "daily_coding": "待考暂定（常规编码模型）",
+    "fast_simple": "待考暂定（轻量快模型）",
+    "free_or_promo": "默认走严档（Tier-B），先跑 model_probe.md 并按独立考分定档"
+  },
+  "known_families": [
+    "Gemini",
+    "Claude",
+    "GPT",
+    "DeepSeek",
+    "Qwen",
+    "GLM",
+    "Kimi",
+    "MiniMax",
+    "StepFun"
+  ],
+  "observed_profiles": []
+}

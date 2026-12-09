@@ -1,0 +1,22 @@
+{
+  "schema_version": "lzh-card/0.0.1",
+  "card_id": "starter-disc",
+  "display_name": "出厂只读默认卡（10 条通用工程底线）",
+  "owner": "default",
+  "version": "0.0.1",
+  "min_player_version": "0.0.1",
+  "readonly": true,
+  "has_boxes": false,
+  "partitions": {
+    "profile": "profile/",
+    "models": "models/",
+    "timeline": "timeline/",
+    "evals": "evals/"
+  },
+  "budget": {
+    "core_max_rules": 10,
+    "recent_timeline_read": 5,
+    "distill_trigger_entries": 30,
+    "archive_idle_days": 90
+  }
+}

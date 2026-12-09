@@ -1,0 +1,12 @@
+{
+  "name": "lzh-hub",
+  "displayName": "LZH-hub 无盘一体化主机",
+  "version": "0.0.1",
+  "description": "无盘一体化随身适配主机插件：内置 100% 零代码纯文字内芯（遵循 agentskills.io，含 assets 只读兜底）、零依赖标准 MCP 管道（11 工具，含一键制卡 create_card、双闸蒸馏 stage_distill/promote_staging 与全格式喂料清洗脱敏）、只读 10 条出厂默认卡与去敏四盒可复制模板；支持本地目录与个人 GitHub 私有仓双轨插拔硬盘级四分区个人卡。",
+  "suggestedPrompts": [
+    "/lzh-hub 打开开机向导并初始化我的个人卡",
+    "挂载我的个人卡并输出动态读盘回执",
+    "重读卡",
+    "把刚才的踩坑记进成长日记（卡住类）"
+  ]
+}

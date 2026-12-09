@@ -1,0 +1,2715 @@
+#!/usr/bin/env node
+/**
+ * LZH-hub built-in zero-dependency stdio MCP server (JSON-RPC 2.0, Node ESM).
+ * Version: 0.0.1 | Zero background timers | Strict vault root sandbox.
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+export const PLAYER_VERSION = '0.0.1';
+const SERVER_NAME = 'lzh-hub-mcp';
+const SUPPORTED_PROTOCOL = '2024-11-05';
+
+const TIMELINE_TYPES = new Set([
+  '新判断',
+  '口径变更',
+  '雷区',
+  '纠正',
+  '架构决定',
+  '卡住',
+  '沉淀',
+  '进化',
+]);
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+export function getPluginRoot() {
+  if (process.env.LZH_HUB_PLUGIN_ROOT) {
+    return path.resolve(process.env.LZH_HUB_PLUGIN_ROOT);
+  }
+  return path.resolve(__dirname, '..');
+}
+
+function expandHome(inputPath) {
+  if (!inputPath || typeof inputPath !== 'string') return inputPath;
+  if (inputPath === '~') return os.homedir();
+  if (inputPath.startsWith('~/') || inputPath.startsWith('~\\')) {
+    return path.join(os.homedir(), inputPath.slice(2));
+  }
+  return inputPath;
+}
+
+function sha256Text(text) {
+  return crypto.createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+function sha256Buffer(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function readJsonFile(filePath) {
+  const raw = fs.readFileSync(filePath, 'utf8');
+  return JSON.parse(raw);
+}
+
+function writeUtf8NoBom(filePath, content) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, content, 'utf8');
+}
+
+function normalizeForCompare(p) {
+  const resolved = path.resolve(p);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+export function assertWithinRoot(rootDir, targetPath) {
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedTarget = path.resolve(targetPath);
+  const cmpRoot = normalizeForCompare(resolvedRoot);
+  const cmpTarget = normalizeForCompare(resolvedTarget);
+  const rootPrefix = cmpRoot.endsWith(path.sep) ? cmpRoot : cmpRoot + path.sep;
+  if (cmpTarget !== cmpRoot && !cmpTarget.startsWith(rootPrefix)) {
+    throw new Error(`PATH_TRAVERSAL_BLOCKED: target escapes root (${resolvedRoot})`);
+  }
+  return resolvedTarget;
+}
+
+export function assertSafeSegment(value, fieldName) {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new Error(`INVALID_${fieldName.toUpperCase()}: must be non-empty string`);
+  }
+  const trimmed = value.trim();
+  if (
+    trimmed.includes('..') ||
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    trimmed.includes(':') ||
+    trimmed.includes('\0')
+  ) {
+    throw new Error(`PATH_TRAVERSAL_BLOCKED: unsafe ${fieldName} "${value}"`);
+  }
+  return trimmed;
+}
+
+export function assertSafeRelativePath(relPath) {
+  if (typeof relPath !== 'string' || !relPath.trim()) {
+    throw new Error('INVALID_RELATIVE_PATH: must be non-empty string');
+  }
+  if (path.isAbsolute(relPath) || relPath.includes('\0') || /^[a-zA-Z]:/.test(relPath)) {
+    throw new Error(`PATH_TRAVERSAL_BLOCKED: absolute path rejected "${relPath}"`);
+  }
+  const segments = relPath.split(/[\\/]+/);
+  if (segments.some((s) => s === '..')) {
+    throw new Error(`PATH_TRAVERSAL_BLOCKED: parent traversal rejected "${relPath}"`);
+  }
+  return relPath.replace(/\\/g, '/');
+}
+
+export function resolveStarterDir(pluginRoot) {
+  const primary = path.join(pluginRoot, 'defaults', 'starter-disc');
+  if (fs.existsSync(path.join(primary, 'card.json'))) return primary;
+  const assetsFallback = path.join(pluginRoot, 'skills', 'lzh-hub', 'assets', 'starter-disc');
+  if (fs.existsSync(path.join(assetsFallback, 'card.json'))) return assetsFallback;
+  return primary;
+}
+
+export function resolveTemplateDir(pluginRoot, templateName) {
+  const safeName = assertSafeSegment(templateName, 'template_name');
+  const primary = path.join(pluginRoot, 'templates', safeName);
+  if (fs.existsSync(primary) && fs.statSync(primary).isDirectory()) return primary;
+  const assetsFallback = path.join(pluginRoot, 'skills', 'lzh-hub', 'assets', safeName);
+  if (fs.existsSync(assetsFallback) && fs.statSync(assetsFallback).isDirectory()) return assetsFallback;
+  return primary;
+}
+
+export function resolveMountPath(pluginRoot) {
+  if (process.env.LZH_HUB_MOUNT_PATH !== undefined && String(process.env.LZH_HUB_MOUNT_PATH).trim() !== '') {
+    return path.resolve(expandHome(String(process.env.LZH_HUB_MOUNT_PATH).trim()));
+  }
+  const pluginMount = path.join(pluginRoot, 'mount.json');
+  if (fs.existsSync(pluginMount)) return pluginMount;
+  const sharedMount = path.join(os.homedir(), '.lzh-hub', 'mount.json');
+  if (fs.existsSync(sharedMount)) return sharedMount;
+  return pluginMount;
+}
+
+export function assertNotStarterTarget(pluginRoot, targetPath, cardId = '') {
+  const starterDirs = [
+    path.join(pluginRoot, 'defaults', 'starter-disc'),
+    path.join(pluginRoot, 'skills', 'lzh-hub', 'assets', 'starter-disc'),
+  ];
+  if (cardId && cardId.trim() === 'starter-disc') {
+    throw new Error('READONLY_STARTER_LOCK: cannot write to built-in readonly starter-disc');
+  }
+  if (targetPath) {
+    const cmpTarget = normalizeForCompare(targetPath);
+    for (const starterDir of starterDirs) {
+      const cmpStarter = normalizeForCompare(starterDir);
+      const prefix = cmpStarter.endsWith(path.sep) ? cmpStarter : cmpStarter + path.sep;
+      if (cmpTarget === cmpStarter || cmpTarget.startsWith(prefix)) {
+        throw new Error('READONLY_STARTER_LOCK: target falls inside readonly starter-disc');
+      }
+    }
+  }
+}
+
+export function scanPrivacyAndSecrets(text) {
+  const src = String(text ?? '');
+  const hits = [];
+  const rules = [
+    { name: 'github_token', re: /(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/ },
+    { name: 'api_sk_token', re: /(?<![A-Za-z0-9])sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b/ },
+    { name: 'aws_access_key', re: /(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}\b/ },
+    { name: 'private_key_block', re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
+    {
+      name: 'explicit_secret_assignment',
+      re: /(?:api[_-]?key|secret[_-]?key|access[_-]?token|client[_-]?secret|password|passwd|auth[_-]?token|密钥|秘钥|令牌|密码|口令)\s*[:=：]\s*[A-Za-z0-9_\-./+]{8,}/i,
+    },
+    {
+      name: 'cn_id_card',
+      re: /(?<![0-9])[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[0-9Xx](?![0-9])/,
+    },
+    {
+      name: 'cn_mobile',
+      re: /(?<![0-9])(?:\+?86[-\s]?)?1[3-9]\d{9}(?![0-9])/,
+    },
+    {
+      name: 'explicit_personal_pii',
+      re: /(?:身份证号?|护照号|家庭住址|门牌号|学号|家人姓名|父母姓名)\s*[:=：]\s*\S+/,
+    },
+  ];
+  for (const rule of rules) {
+    if (rule.re.test(src)) {
+      hits.push(rule.name);
+    }
+  }
+  return hits;
+}
+
+export function compareSemver(a, b) {
+  const pa = String(a || '').trim().split('.').map((n) => Number.parseInt(n, 10));
+  const pb = String(b || '').trim().split('.').map((n) => Number.parseInt(n, 10));
+  if (pa.length !== 3 || pb.length !== 3 || pa.some(Number.isNaN) || pb.some(Number.isNaN)) {
+    return null;
+  }
+  for (let i = 0; i < 3; i += 1) {
+    if (pa[i] > pb[i]) return 1;
+    if (pa[i] < pb[i]) return -1;
+  }
+  return 0;
+}
+
+export function isPlayerCompatible(minPlayerVersion, playerVersion = PLAYER_VERSION) {
+  if (!minPlayerVersion) return true;
+  const cmp = compareSemver(playerVersion, minPlayerVersion);
+  return cmp !== null && cmp >= 0;
+}
+
+function getRuntimeContext() {
+  const pluginRoot = getPluginRoot();
+  const starterDir = resolveStarterDir(pluginRoot);
+  const templatesDir = path.join(pluginRoot, 'templates');
+  const mountPath = resolveMountPath(pluginRoot);
+  let mount = {
+    mode: 'local',
+    local_vault_path: path.join(os.homedir(), '.lzh-hub'),
+    default_home_vault_path: '~/.lzh-hub',
+    github_repo: '',
+    github_branch: 'main',
+    sync_before_read: false,
+    version: PLAYER_VERSION,
+  };
+  if (fs.existsSync(mountPath)) {
+    try {
+      const parsed = readJsonFile(mountPath);
+      mount = { ...mount, ...parsed };
+    } catch {
+      // Keep safe defaults if mount.json is malformed.
+    }
+  }
+  const vaultRoot = process.env.LZH_HUB_VAULT_ROOT
+    ? path.resolve(expandHome(process.env.LZH_HUB_VAULT_ROOT))
+    : path.resolve(expandHome(mount.local_vault_path || mount.default_home_vault_path || '~/.lzh-hub'));
+  return { pluginRoot, starterDir, templatesDir, mountPath, mount, vaultRoot };
+}
+
+function formatNowLocal() {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const y = d.getFullYear();
+  const m = pad(d.getMonth() + 1);
+  const day = pad(d.getDate());
+  const hh = pad(d.getHours());
+  const mm = pad(d.getMinutes());
+  const ss = pad(d.getSeconds());
+  return {
+    date: `${y}-${m}-${day}`,
+    dateTime: `${y}-${m}-${day} ${hh}:${mm}`,
+    fileStamp: `${y}${m}${day}-${hh}${mm}`,
+    idStamp: `${y}${m}${day}-${hh}${mm}${ss}`,
+    iso: d.toISOString(),
+  };
+}
+
+function readTimelineEntries(cardDir, limit = 5) {
+  const timelineDir = path.join(cardDir, 'timeline');
+  if (!fs.existsSync(timelineDir)) {
+    return { totalActive: 0, latestFile: '无', entries: [] };
+  }
+  const files = fs
+    .readdirSync(timelineDir)
+    .filter((f) => {
+      const lower = f.toLowerCase();
+      return lower.endsWith('.md') && lower !== 'readme.md' && lower !== 'handoff.md';
+    })
+    .sort()
+    .reverse();
+
+  const rawItems = files.map((file) => {
+    const fullPath = path.join(timelineDir, file);
+    const content = fs.readFileSync(fullPath, 'utf8');
+    return { file, content };
+  });
+
+  const obsoleteFiles = new Set();
+  for (const item of rawItems) {
+    const match = item.content.match(/^作废旧条[：:]\s*(.+)$/m);
+    if (match && match[1] && !match[1].trim().startsWith('无')) {
+      const refText = match[1].trim();
+      for (const candidate of files) {
+        if (refText.includes(candidate)) {
+          obsoleteFiles.add(candidate);
+        }
+      }
+    }
+  }
+
+  const active = rawItems.filter((item) => !obsoleteFiles.has(item.file));
+  const recent = active.slice(0, limit);
+  return {
+    totalActive: active.length,
+    latestFile: active.length > 0 ? active[0].file : '无',
+    entries: recent,
+  };
+}
+
+function trimUtf8Bytes(text, maxBytes) {
+  if (maxBytes <= 0) return '';
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  let out = '';
+  const suffix = '…';
+  const limit = Math.max(0, maxBytes - Buffer.byteLength(suffix, 'utf8'));
+  for (const ch of text) {
+    const next = out + ch;
+    if (Buffer.byteLength(next, 'utf8') > limit) break;
+    out = next;
+  }
+  return out ? out + suffix : '';
+}
+
+function extractHandoffSummary(cardDir, maxBytes = 500) {
+  const handoffPath = path.join(cardDir, 'timeline', 'HANDOFF.md');
+  if (!fs.existsSync(handoffPath)) return '';
+  const raw = fs.readFileSync(handoffPath, 'utf8').trim();
+  if (!raw) return '';
+
+  const sections = {};
+  let current = '';
+  for (const line of raw.split(/\r?\n/)) {
+    const heading = line.match(/^##\s+(.+)$/);
+    if (heading) {
+      current = heading[1].trim();
+      sections[current] = [];
+      continue;
+    }
+    const cleaned = line.replace(/^[-*]\s+/, '').trim();
+    if (current && cleaned) {
+      sections[current].push(cleaned);
+    }
+  }
+
+  const stripMd = (s) => s.replace(/[`*]/g, '').replace(/__/g, '').replace(/\s+/g, ' ').trim();
+  const pickFirst = (keyPrefix) => {
+    const key = Object.keys(sections).find((k) => k.includes(keyPrefix));
+    return key && sections[key].length > 0 ? stripMd(sections[key][0]) : '';
+  };
+
+  const goal = pickFirst('当前目标');
+  const pitfalls = pickFirst('已踩死路');
+  const nextStep = pickFirst('下一个 AI 接手第一步') || pickFirst('接手第一步');
+
+  const items = [];
+  if (goal) items.push({ key: 'goal', order: 0, prefix: '目标:', text: goal });
+  if (pitfalls) items.push({ key: 'pitfalls', order: 1, prefix: '避坑:', text: pitfalls });
+  if (nextStep) items.push({ key: 'next', order: 2, prefix: '下一步:', text: nextStep });
+
+  if (items.length === 0) {
+    const fallback = raw
+      .split(/\r?\n/)
+      .map((l) => stripMd(l))
+      .filter(Boolean)
+      .slice(0, 3)
+      .join(' | ');
+    return trimUtf8Bytes(fallback, maxBytes);
+  }
+
+  const sep = ' | ';
+  const sepBytes = Buffer.byteLength(sep, 'utf8');
+  const fullJoined = items.map((p) => `${p.prefix}${p.text}`).join(sep);
+  if (Buffer.byteLength(fullJoined, 'utf8') <= maxBytes) {
+    return fullJoined;
+  }
+
+  // Priority quota: next_step (highest, never truncate first) > pitfalls > goal.
+  const priorityOrder = ['next', 'pitfalls', 'goal']
+    .map((k) => items.find((it) => it.key === k))
+    .filter(Boolean);
+
+  const chosen = [];
+  let remaining = maxBytes;
+  for (const item of priorityOrder) {
+    const fullPart = `${item.prefix}${item.text}`;
+    const needSep = chosen.length > 0 ? sepBytes : 0;
+    const fullBytes = Buffer.byteLength(fullPart, 'utf8');
+    if (needSep + fullBytes <= remaining) {
+      chosen.push({ order: item.order, rendered: fullPart });
+      remaining -= needSep + fullBytes;
+    } else {
+      const prefixBytes = Buffer.byteLength(item.prefix, 'utf8');
+      const bodyBudget = remaining - needSep - prefixBytes;
+      // Preserve 下一步 even if tight; drop lower-priority items if <6 bytes remain for body.
+      if (item.key === 'next' && remaining > 0) {
+        const rendered =
+          bodyBudget > 0 ? item.prefix + trimUtf8Bytes(item.text, bodyBudget) : trimUtf8Bytes(fullPart, remaining);
+        if (rendered) chosen.push({ order: item.order, rendered });
+        remaining = 0;
+      } else if (bodyBudget >= 6) {
+        chosen.push({ order: item.order, rendered: item.prefix + trimUtf8Bytes(item.text, bodyBudget) });
+        remaining = 0;
+      }
+      if (item.key === 'next') break;
+    }
+  }
+
+  chosen.sort((a, b) => a.order - b.order);
+  const out = chosen.map((c) => c.rendered).join(sep);
+  return Buffer.byteLength(out, 'utf8') <= maxBytes ? out : trimUtf8Bytes(out, maxBytes);
+}
+
+function countStagingItems(vaultRoot) {
+  const stagingDir = path.join(vaultRoot, 'staging');
+  if (!fs.existsSync(stagingDir)) return 0;
+  return fs
+    .readdirSync(stagingDir)
+    .filter((name) => {
+      if (name.toLowerCase() === 'readme.md') return false;
+      const full = path.join(stagingDir, name);
+      return fs.statSync(full).isFile();
+    }).length;
+}
+
+function computeCardShortSha(cardDir) {
+  const parts = [];
+  const candidates = [
+    'card.json',
+    path.join('profile', 'core.md'),
+    path.join('profile', 'style_examples.md'),
+  ];
+  for (const rel of candidates) {
+    const full = path.join(cardDir, rel);
+    if (fs.existsSync(full)) {
+      parts.push(`${rel}:${fs.readFileSync(full, 'utf8')}`);
+    }
+  }
+  return sha256Text(parts.join('\n---\n')).slice(0, 8);
+}
+
+export function evaluateCompliance(relativePath, content) {
+  const violations = [];
+  const norm = relativePath.replace(/\\/g, '/');
+  if (norm.endsWith('.json')) {
+    try {
+      JSON.parse(content);
+    } catch (err) {
+      violations.push(`invalid_json: ${err.message}`);
+    }
+  }
+  const secretHits = scanPrivacyAndSecrets(content);
+  if (secretHits.length > 0) {
+    violations.push(`privacy_or_secret_hit: ${secretHits.join(',')}`);
+  }
+  if (/\bA\/B\/C\b|字母选项|选字母|只报字母|A\/B\s*一项/.test(content)) {
+    violations.push('letter_option_residue');
+  }
+  if (!norm.includes('/timeline/') && !norm.startsWith('timeline/')) {
+    const nonObsoleteLines = content
+      .split(/\r?\n/)
+      .filter((line) => line.toLowerCase().includes('lzx-hub') && !line.includes('作废'));
+    if (nonObsoleteLines.length > 0) {
+      violations.push('obsolete_name_lzx_hub');
+    }
+  }
+  if (norm.endsWith('profile/core.md')) {
+    const numberedRules = content.split(/\r?\n/).filter((l) => /^\d+\.\s+/.test(l.trim())).length;
+    if (numberedRules > 30) {
+      violations.push(`core_budget_exceeded: ${numberedRules}>30`);
+    }
+  }
+  if (norm.includes('/boxes/') && norm.endsWith('.md')) {
+    const lines = content.split(/\r?\n/);
+    if (lines.length > 200) {
+      violations.push(`box_lines_exceeded: ${lines.length}>200`);
+    }
+    if (!content.includes('先做') || !content.includes('何时停') || !content.includes('何时换路')) {
+      violations.push('missing_3line_priority_header');
+    }
+  }
+  return { compliant: violations.length === 0, violations };
+}
+
+export function resolveConflict(ctx, { relative_path, incoming_content, source_label = 'remote' }) {
+  const safeRel = assertSafeRelativePath(relative_path);
+  const targetPath = assertWithinRoot(ctx.vaultRoot, path.join(ctx.vaultRoot, safeRel));
+  assertNotStarterTarget(ctx.pluginRoot, targetPath);
+
+  const localContent = fs.existsSync(targetPath) ? fs.readFileSync(targetPath, 'utf8') : '';
+  const incomingText = String(incoming_content ?? '');
+  const localSha = sha256Text(localContent);
+  const incomingSha = sha256Text(incomingText);
+  const now = formatNowLocal();
+  const conflictId = `${now.idStamp}_${sha256Text(safeRel + incomingSha).slice(0, 6)}`;
+  const conflictDir = assertWithinRoot(
+    ctx.vaultRoot,
+    path.join(ctx.vaultRoot, 'archive', 'conflicts', conflictId)
+  );
+  fs.mkdirSync(conflictDir, { recursive: true });
+
+  const localSnapPath = path.join(conflictDir, 'local_snapshot.bak');
+  const incomingSnapPath = path.join(conflictDir, 'incoming_snapshot.bak');
+  writeUtf8NoBom(localSnapPath, localContent);
+  writeUtf8NoBom(incomingSnapPath, incomingText);
+
+  const localEval = evaluateCompliance(safeRel, localContent);
+  const incomingEval = evaluateCompliance(safeRel, incomingText);
+
+  let winner = 'local';
+  let loserRole = 'incoming';
+  let reason = '';
+  let stagedPath = null;
+
+  if (localEval.compliant && !incomingEval.compliant) {
+    winner = 'local';
+    loserRole = 'incoming';
+    reason = `确定性合规硬指标裁决：本地版全合规，入站版违规（${incomingEval.violations.join('; ')}），本地版胜出留岗。`;
+  } else if (!localEval.compliant && incomingEval.compliant) {
+    winner = 'incoming';
+    loserRole = 'local';
+    reason = `确定性合规硬指标裁决：入站版全合规，本地版违规（${localEval.violations.join('; ')}），入站版胜出写回。`;
+    writeUtf8NoBom(targetPath, incomingText);
+  } else if (localEval.compliant && incomingEval.compliant) {
+    winner = 'tie_keep_local_stage_incoming';
+    loserRole = 'incoming';
+    reason = '双方均通过合规硬指标，按「平局保稳暂存」保留本地稳态版在岗，入站版暂存至 staging/ 待独立裁判或用户裁定。';
+    const stageName = `conflict_${conflictId}_${path.basename(safeRel)}`;
+    stagedPath = assertWithinRoot(ctx.vaultRoot, path.join(ctx.vaultRoot, 'staging', stageName));
+    writeUtf8NoBom(stagedPath, incomingText);
+  } else {
+    winner = 'both_noncompliant_keep_local';
+    loserRole = 'incoming';
+    reason = `双方均存在合规问题（local: ${localEval.violations.join('; ')} | incoming: ${incomingEval.violations.join('; ')}），保守留原版并归档备查。`;
+  }
+
+  const loserContent = loserRole === 'local' ? localContent : incomingText;
+  const loserPath = path.join(conflictDir, 'loser.bak');
+  writeUtf8NoBom(loserPath, loserContent);
+
+  const meta = {
+    conflict_id: conflictId,
+    created_at: now.iso,
+    relative_path: safeRel,
+    source_label,
+    winner,
+    loser_role: loserRole,
+    local_sha256: localSha,
+    incoming_sha256: incomingSha,
+    local_eval: localEval,
+    incoming_eval: incomingEval,
+    staged_path: stagedPath ? path.relative(ctx.vaultRoot, stagedPath).replace(/\\/g, '/') : null,
+  };
+  writeUtf8NoBom(path.join(conflictDir, 'meta.json'), JSON.stringify(meta, null, 2) + '\n');
+
+  const verdictLines = [
+    `# 仲裁判词（${conflictId}）`,
+    '',
+    `- 时间：${now.dateTime}`,
+    `- 冲突文件：\`${safeRel}\``,
+    `- 入站来源：\`${source_label}\``,
+    `- 本地快照 SHA-256：\`${localSha}\``,
+    `- 入站快照 SHA-256：\`${incomingSha}\``,
+    `- 本地合规判定：${localEval.compliant ? 'PASS' : 'FAIL (' + localEval.violations.join('; ') + ')'}`,
+    `- 入站合规判定：${incomingEval.compliant ? 'PASS' : 'FAIL (' + incomingEval.violations.join('; ') + ')'}`,
+    `- 最终裁决：\`${winner}\``,
+    `- 裁决理由：${reason}`,
+    `- 败者归档：\`archive/conflicts/${conflictId}/loser.bak\``,
+    `- 一键恢复原版：调用 \`pull_latest({ "restore_conflict_id": "${conflictId}", "restore_target": "local" })\``,
+    '',
+  ];
+  const verdictPath = path.join(conflictDir, 'verdict.md');
+  writeUtf8NoBom(verdictPath, verdictLines.join('\n'));
+
+  return {
+    ok: true,
+    action: 'conflict_resolved',
+    conflict_id: conflictId,
+    relative_path: safeRel,
+    winner,
+    loser_role: loserRole,
+    reason,
+    local_sha256: localSha,
+    incoming_sha256: incomingSha,
+    local_eval: localEval,
+    incoming_eval: incomingEval,
+    verdict_path: verdictPath,
+    loser_path: loserPath,
+    staged_path: stagedPath,
+  };
+}
+
+export function restoreConflict(ctx, { conflict_id, restore_target = 'local' }) {
+  const safeId = assertSafeSegment(conflict_id, 'conflict_id');
+  const conflictDir = assertWithinRoot(
+    ctx.vaultRoot,
+    path.join(ctx.vaultRoot, 'archive', 'conflicts', safeId)
+  );
+  const metaPath = path.join(conflictDir, 'meta.json');
+  if (!fs.existsSync(metaPath)) {
+    throw new Error(`CONFLICT_NOT_FOUND: ${safeId}`);
+  }
+  const meta = readJsonFile(metaPath);
+  const safeRel = assertSafeRelativePath(meta.relative_path);
+  const targetPath = assertWithinRoot(ctx.vaultRoot, path.join(ctx.vaultRoot, safeRel));
+  assertNotStarterTarget(ctx.pluginRoot, targetPath);
+
+  let snapFile = 'local_snapshot.bak';
+  let expectedSha = meta.local_sha256;
+  if (restore_target === 'incoming') {
+    snapFile = 'incoming_snapshot.bak';
+    expectedSha = meta.incoming_sha256;
+  } else if (restore_target === 'loser') {
+    snapFile = 'loser.bak';
+    expectedSha = meta.loser_role === 'local' ? meta.local_sha256 : meta.incoming_sha256;
+  }
+
+  const snapPath = path.join(conflictDir, snapFile);
+  if (!fs.existsSync(snapPath)) {
+    throw new Error(`SNAPSHOT_NOT_FOUND: ${snapFile}`);
+  }
+  const snapContent = fs.readFileSync(snapPath, 'utf8');
+  writeUtf8NoBom(targetPath, snapContent);
+  const readback = fs.readFileSync(targetPath, 'utf8');
+  const restoredSha = sha256Text(readback);
+
+  const verdictPath = path.join(conflictDir, 'verdict.md');
+  if (fs.existsSync(verdictPath)) {
+    const now = formatNowLocal();
+    const note = `\n- 人工恢复记录（${now.dateTime}）：已恢复 \`${restore_target}\` 快照，SHA-256=\`${restoredSha}\`（与快照一致=${restoredSha === expectedSha}），建议追加纠正日记反哺校准活尺子。\n`;
+    fs.appendFileSync(verdictPath, note, 'utf8');
+  }
+
+  return {
+    ok: true,
+    action: 'conflict_restored',
+    conflict_id: safeId,
+    restore_target,
+    relative_path: safeRel,
+    expected_sha256: expectedSha,
+    restored_sha256: restoredSha,
+    sha256_match: restoredSha === expectedSha,
+  };
+}
+
+function isNotFoundError(err) {
+  const text = `${err?.stderr || ''}\n${err?.stdout || ''}\n${err?.message || ''}`;
+  return /\b404\b|Not Found/i.test(text);
+}
+
+function redactTokenFromText(text, token) {
+  let out = String(text || '');
+  if (token) {
+    out = out.split(token).join('[REDACTED_TOKEN]');
+  }
+  out = out.replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{12,}\b/g, '[REDACTED_TOKEN]');
+  out = out.replace(/\bgithub_pat_[A-Za-z0-9_]{16,}\b/g, '[REDACTED_TOKEN]');
+  return out;
+}
+
+function isGhUnavailableError(err) {
+  const code = String(err?.code || '');
+  const text = `${code} ${err?.stderr || ''} ${err?.stdout || ''} ${err?.message || ''}`;
+  return (
+    code === 'ENOENT' ||
+    code === 'EACCES' ||
+    /not logged into|gh auth login|ENOENT|is not recognized|command not found/i.test(text)
+  );
+}
+
+function assertSafeGithubRepo(repo) {
+  if (!/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(repo)) {
+    throw new Error(`INVALID_GITHUB_REPO: "${repo}" must be owner/repo`);
+  }
+  return repo;
+}
+
+function createFetchRemoteProvider(repo, branch) {
+  assertSafeGithubRepo(repo);
+  const rawBase = String(process.env.LZH_HUB_GITHUB_API_BASE || 'https://api.github.com').trim();
+  const apiBase = rawBase.replace(/\/+$/, '');
+  if (!/^https?:\/\//i.test(apiBase)) {
+    throw new Error('INVALID_API_BASE: LZH_HUB_GITHUB_API_BASE must start with http:// or https://');
+  }
+  const token =
+    String(process.env.LZH_HUB_GITHUB_TOKEN || '').trim() ||
+    String(process.env.GITHUB_TOKEN || '').trim();
+  const encodeRepoPath = (relPath) =>
+    assertSafeRelativePath(relPath)
+      .split('/')
+      .filter(Boolean)
+      .map((seg) => encodeURIComponent(seg))
+      .join('/');
+
+  async function apiGetJson(endpointPath, { allowNotFound = false } = {}) {
+    const url = `${apiBase}${endpointPath}`;
+    const headers = {
+      Accept: 'application/vnd.github+json',
+      'User-Agent': `lzh-hub-mcp/${PLAYER_VERSION}`,
+      'X-GitHub-Api-Version': '2022-11-28',
+    };
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    try {
+      const res = await fetch(url, {
+        method: 'GET',
+        headers,
+        signal: AbortSignal.timeout(8000),
+      });
+      if (allowNotFound && res.status === 404) {
+        return { notFound: true, status: 404, data: null };
+      }
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => '');
+        let detail = '';
+        try {
+          const parsedErr = JSON.parse(errBody);
+          if (parsedErr?.message) detail = `: ${parsedErr.message}`;
+        } catch {
+          // ignore non-json error body
+        }
+        throw new Error(
+          redactTokenFromText(
+            `GitHub REST ${res.status} ${res.statusText || 'Error'}${detail}`,
+            token
+          )
+        );
+      }
+      const data = await res.json();
+      return { notFound: false, status: res.status, data };
+    } catch (err) {
+      throw new Error(redactTokenFromText(err?.message || String(err), token));
+    }
+  }
+
+  return {
+    isMock: false,
+    transport: 'fetch',
+    async getHeadShortSha() {
+      const res = await apiGetJson(`/repos/${repo}/commits/${encodeURIComponent(branch)}`);
+      const sha = String(res.data?.sha || '').trim();
+      if (!sha) throw new Error('GitHub REST response missing commit sha');
+      return sha.slice(0, 8);
+    },
+    async readFileText(relPath) {
+      const encoded = encodeRepoPath(relPath);
+      const res = await apiGetJson(
+        `/repos/${repo}/contents/${encoded}?ref=${encodeURIComponent(branch)}`,
+        { allowNotFound: true }
+      );
+      if (res.notFound) {
+        return { exists: false, content: null };
+      }
+      const parsed = res.data;
+      if (parsed && parsed.encoding === 'base64' && typeof parsed.content === 'string') {
+        const decoded = Buffer.from(parsed.content.replace(/\n/g, ''), 'base64').toString('utf8');
+        return { exists: true, content: decoded };
+      }
+      if (typeof parsed?.content === 'string') {
+        return { exists: true, content: parsed.content };
+      }
+      return { exists: false, content: null };
+    },
+    async listDir(relPath) {
+      const encoded = encodeRepoPath(relPath);
+      const res = await apiGetJson(
+        `/repos/${repo}/contents/${encoded}?ref=${encodeURIComponent(branch)}`,
+        { allowNotFound: true }
+      );
+      if (res.notFound || !Array.isArray(res.data)) {
+        return [];
+      }
+      return res.data.map((item) => ({
+        name: String(item.name || ''),
+        type: item.type === 'dir' ? 'dir' : 'file',
+      }));
+    },
+  };
+}
+
+function createRemoteProvider(ctx) {
+  const mockRootEnv = process.env.LZH_HUB_MOCK_REMOTE_DIR;
+  if (mockRootEnv) {
+    const mockRoot = path.resolve(mockRootEnv);
+    return {
+      isMock: true,
+      transport: 'mock-dir',
+      async getHeadShortSha() {
+        if (!fs.existsSync(mockRoot)) {
+          throw new Error(`mock remote dir not found: ${mockRoot}`);
+        }
+        const shaFile = path.join(mockRoot, '.mock_head_sha');
+        if (fs.existsSync(shaFile)) {
+          return fs.readFileSync(shaFile, 'utf8').trim().slice(0, 8);
+        }
+        return 'mock0001';
+      },
+      async readFileText(relPath) {
+        const safeRel = assertSafeRelativePath(relPath);
+        const full = assertWithinRoot(mockRoot, path.join(mockRoot, safeRel));
+        if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
+          return { exists: false, content: null };
+        }
+        return { exists: true, content: fs.readFileSync(full, 'utf8') };
+      },
+      async listDir(relPath) {
+        const safeRel = assertSafeRelativePath(relPath);
+        const full = assertWithinRoot(mockRoot, path.join(mockRoot, safeRel));
+        if (!fs.existsSync(full) || !fs.statSync(full).isDirectory()) {
+          return [];
+        }
+        return fs.readdirSync(full, { withFileTypes: true }).map((entry) => ({
+          name: entry.name,
+          type: entry.isDirectory() ? 'dir' : 'file',
+        }));
+      },
+    };
+  }
+
+  const repo = String(ctx.mount.github_repo || '').trim();
+  const branch = String(ctx.mount.github_branch || 'main').trim();
+  const fetchProvider = createFetchRemoteProvider(repo, branch);
+
+  const forceFetch =
+    process.env.LZH_HUB_DISABLE_GH === '1' ||
+    Boolean(String(process.env.LZH_HUB_GITHUB_API_BASE || '').trim()) ||
+    Boolean(String(process.env.LZH_HUB_GITHUB_TOKEN || '').trim());
+  if (forceFetch) {
+    return fetchProvider;
+  }
+
+  let useFetchFallback = false;
+  const encodeRepoPath = (relPath) =>
+    assertSafeRelativePath(relPath)
+      .split('/')
+      .filter(Boolean)
+      .map((seg) => encodeURIComponent(seg))
+      .join('/');
+
+  return {
+    isMock: false,
+    transport: 'gh-with-fetch-fallback',
+    async getHeadShortSha() {
+      if (useFetchFallback) return fetchProvider.getHeadShortSha();
+      try {
+        const headRaw = execFileSync(
+          'gh',
+          ['api', `repos/${repo}/commits/${encodeURIComponent(branch)}`, '--jq', '.sha'],
+          { encoding: 'utf8', timeout: 8000, stdio: ['ignore', 'pipe', 'pipe'] }
+        ).trim();
+        return headRaw.slice(0, 8);
+      } catch (err) {
+        if (isGhUnavailableError(err)) {
+          useFetchFallback = true;
+          return fetchProvider.getHeadShortSha();
+        }
+        throw err;
+      }
+    },
+    async readFileText(relPath) {
+      if (useFetchFallback) return fetchProvider.readFileText(relPath);
+      const encoded = encodeRepoPath(relPath);
+      try {
+        const raw = execFileSync(
+          'gh',
+          ['api', `repos/${repo}/contents/${encoded}?ref=${encodeURIComponent(branch)}`],
+          { encoding: 'utf8', timeout: 8000, stdio: ['ignore', 'pipe', 'pipe'] }
+        );
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.encoding === 'base64' && typeof parsed.content === 'string') {
+          const decoded = Buffer.from(parsed.content.replace(/\n/g, ''), 'base64').toString('utf8');
+          return { exists: true, content: decoded };
+        }
+        if (typeof parsed?.content === 'string') {
+          return { exists: true, content: parsed.content };
+        }
+        return { exists: false, content: null };
+      } catch (err) {
+        if (isGhUnavailableError(err)) {
+          useFetchFallback = true;
+          return fetchProvider.readFileText(relPath);
+        }
+        if (isNotFoundError(err)) {
+          return { exists: false, content: null };
+        }
+        throw err;
+      }
+    },
+    async listDir(relPath) {
+      if (useFetchFallback) return fetchProvider.listDir(relPath);
+      const encoded = encodeRepoPath(relPath);
+      try {
+        const raw = execFileSync(
+          'gh',
+          ['api', `repos/${repo}/contents/${encoded}?ref=${encodeURIComponent(branch)}`],
+          { encoding: 'utf8', timeout: 8000, stdio: ['ignore', 'pipe', 'pipe'] }
+        );
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return [];
+        return parsed.map((item) => ({
+          name: String(item.name || ''),
+          type: item.type === 'dir' ? 'dir' : 'file',
+        }));
+      } catch (err) {
+        if (isGhUnavailableError(err)) {
+          useFetchFallback = true;
+          return fetchProvider.listDir(relPath);
+        }
+        if (isNotFoundError(err)) {
+          return [];
+        }
+        throw err;
+      }
+    },
+  };
+}
+
+async function handlePullLatest(ctx, args = {}) {
+  if (args.restore_conflict_id) {
+    return restoreConflict(ctx, {
+      conflict_id: args.restore_conflict_id,
+      restore_target: args.restore_target || 'local',
+    });
+  }
+  if (args.incoming_conflict) {
+    return resolveConflict(ctx, args.incoming_conflict);
+  }
+
+  const now = formatNowLocal();
+  const offlineOnly = Boolean(args.offline_only);
+  const indexPath = path.join(ctx.vaultRoot, 'hub.index.json');
+  const hasLocalIndex = fs.existsSync(indexPath);
+  const localIndex = hasLocalIndex ? readJsonFile(indexPath) : null;
+  const localIndexSha = hasLocalIndex ? sha256Text(fs.readFileSync(indexPath, 'utf8')).slice(0, 8) : 'none';
+  const stagingCount = countStagingItems(ctx.vaultRoot);
+
+  const hasRemoteSource = Boolean(ctx.mount.github_repo) || Boolean(process.env.LZH_HUB_MOCK_REMOTE_DIR);
+  const wantRemote =
+    !offlineOnly &&
+    Boolean(ctx.mount.sync_before_read) &&
+    hasRemoteSource &&
+    (ctx.mount.mode === 'hybrid' || ctx.mount.mode === 'github');
+
+  if (!wantRemote) {
+    return {
+      ok: true,
+      channel: offlineOnly ? `local-fallback@${now.date}` : 'local',
+      offline_fallback: offlineOnly,
+      remote_schema_status: offlineOnly ? 'offline_only' : 'local_only',
+      reason: offlineOnly ? 'offline_only requested; using local vault cache' : 'local mode active',
+      vault_root: ctx.vaultRoot,
+      active_card: localIndex?.active_card || 'starter-disc',
+      local_index_short_sha: localIndexSha,
+      staging_count: stagingCount,
+    };
+  }
+
+  const repo = String(ctx.mount.github_repo || 'mock-remote').trim();
+  const branch = String(ctx.mount.github_branch || 'main').trim();
+  const modePrefix = ctx.mount.mode === 'github' ? 'github' : 'hybrid';
+
+  try {
+    const remote = createRemoteProvider(ctx);
+    const remoteHeadShortSha = await remote.getHeadShortSha();
+    const remoteIndexRes = await remote.readFileText('hub.index.json');
+
+    if (!remoteIndexRes.exists) {
+      return {
+        ok: true,
+        channel: `${modePrefix}-legacy@${remoteHeadShortSha}`,
+        offline_fallback: false,
+        remote_schema_status: 'legacy_v2_detected',
+        message: '远端仓库仍为 V2.0 旧结构（无 hub.index.json），已安全保持本地 0.0.1 卡运行，待授权升级云仓后再同步。',
+        github_repo: repo,
+        github_branch: branch,
+        remote_head_short_sha: remoteHeadShortSha,
+        local_index_short_sha: localIndexSha,
+        active_card: localIndex?.active_card || 'starter-disc',
+        pulled_timeline: [],
+        skipped_timeline: [],
+        conflicts_resolved: [],
+        staging_count: stagingCount,
+      };
+    }
+
+    const remoteIndex = JSON.parse(remoteIndexRes.content);
+    const remoteActiveCard = assertSafeSegment(
+      remoteIndex.active_card || localIndex?.active_card || 'starter-disc',
+      'remote_active_card'
+    );
+
+    const pulledTimeline = [];
+    const skippedTimeline = [];
+    const conflictsResolved = [];
+
+    if (remoteActiveCard !== 'starter-disc') {
+      const localCardDir = assertWithinRoot(
+        ctx.vaultRoot,
+        path.join(ctx.vaultRoot, 'cards', remoteActiveCard)
+      );
+      if (fs.existsSync(localCardDir)) {
+        const remoteTimelineDir = `cards/${remoteActiveCard}/timeline`;
+        const remoteEntries = await remote.listDir(remoteTimelineDir);
+        const localTimelineDir = assertWithinRoot(ctx.vaultRoot, path.join(localCardDir, 'timeline'));
+        fs.mkdirSync(localTimelineDir, { recursive: true });
+
+        for (const item of remoteEntries) {
+          if (item.type !== 'file') continue;
+          const lowerName = item.name.toLowerCase();
+          if (!lowerName.endsWith('.md') || lowerName === 'readme.md' || lowerName === 'handoff.md') continue;
+
+          let safeName;
+          try {
+            safeName = assertSafeSegment(item.name, 'timeline_file');
+          } catch (err) {
+            skippedTimeline.push({ filename: item.name, reason: err.message });
+            continue;
+          }
+
+          const localFilePath = assertWithinRoot(ctx.vaultRoot, path.join(localTimelineDir, safeName));
+          assertNotStarterTarget(ctx.pluginRoot, localFilePath, remoteActiveCard);
+          if (fs.existsSync(localFilePath)) {
+            continue; // Append-only: never overwrite existing local timeline entries.
+          }
+
+          const remoteFile = await remote.readFileText(`${remoteTimelineDir}/${safeName}`);
+          if (!remoteFile.exists) continue;
+
+          const privacyHits = scanPrivacyAndSecrets(remoteFile.content);
+          if (privacyHits.length > 0) {
+            skippedTimeline.push({
+              filename: safeName,
+              reason: `PRIVACY_OR_SECRET_BLOCKED: detected [${privacyHits.join(', ')}]`,
+            });
+            continue;
+          }
+
+          const expectedSha = sha256Text(remoteFile.content);
+          writeUtf8NoBom(localFilePath, remoteFile.content);
+          const readbackSha = sha256Text(fs.readFileSync(localFilePath, 'utf8'));
+          if (readbackSha !== expectedSha) {
+            throw new Error(`TIMELINE_PULL_SHA_MISMATCH: ${safeName}`);
+          }
+          pulledTimeline.push({
+            filename: safeName,
+            path: localFilePath,
+            sha256: readbackSha,
+          });
+        }
+
+        const remoteCoreRel = `cards/${remoteActiveCard}/profile/core.md`;
+        const remoteCore = await remote.readFileText(remoteCoreRel);
+        const localCorePath = assertWithinRoot(
+          ctx.vaultRoot,
+          path.join(localCardDir, 'profile', 'core.md')
+        );
+        if (remoteCore.exists && fs.existsSync(localCorePath)) {
+          const localCoreText = fs.readFileSync(localCorePath, 'utf8');
+          if (sha256Text(localCoreText) !== sha256Text(remoteCore.content)) {
+            const arb = resolveConflict(ctx, {
+              relative_path: remoteCoreRel,
+              incoming_content: remoteCore.content,
+              source_label: `remote@${remoteHeadShortSha}`,
+            });
+            conflictsResolved.push(arb);
+          }
+        }
+      }
+    }
+
+    const stagingCountAfter = countStagingItems(ctx.vaultRoot);
+    return {
+      ok: true,
+      channel: `${modePrefix}@${remoteHeadShortSha}`,
+      offline_fallback: false,
+      remote_schema_status: 'v0.0.1_compatible',
+      github_repo: repo,
+      github_branch: branch,
+      remote_head_short_sha: remoteHeadShortSha,
+      local_index_short_sha: localIndexSha,
+      active_card: localIndex?.active_card || remoteActiveCard,
+      remote_active_card: remoteActiveCard,
+      pulled_timeline: pulledTimeline,
+      skipped_timeline: skippedTimeline,
+      conflicts_resolved: conflictsResolved,
+      staging_count: stagingCountAfter,
+    };
+  } catch (err) {
+    return {
+      ok: true,
+      channel: `local-fallback@${now.date}`,
+      offline_fallback: true,
+      remote_schema_status: 'unreachable',
+      reason: `remote_unreachable: ${err.message}`,
+      vault_root: ctx.vaultRoot,
+      active_card: localIndex?.active_card || 'starter-disc',
+      local_index_short_sha: localIndexSha,
+      staging_count: stagingCount,
+    };
+  }
+}
+
+async function handleReadActiveCard(ctx, args = {}) {
+  const indexPath = path.join(ctx.vaultRoot, 'hub.index.json');
+  const hasVaultIndex = fs.existsSync(indexPath);
+  const indexData = hasVaultIndex ? readJsonFile(indexPath) : null;
+
+  const hasRemoteSource = Boolean(ctx.mount.github_repo) || Boolean(process.env.LZH_HUB_MOCK_REMOTE_DIR);
+  const shouldSyncRemote =
+    !args.skip_remote &&
+    Boolean(ctx.mount.sync_before_read) &&
+    hasRemoteSource &&
+    (ctx.mount.mode === 'hybrid' || ctx.mount.mode === 'github');
+
+  let channel = 'local';
+  let syncSummary = null;
+  if (shouldSyncRemote) {
+    const pullRes = await handlePullLatest(ctx, {});
+    channel = pullRes.channel || 'local';
+    syncSummary = {
+      remote_schema_status: pullRes.remote_schema_status || null,
+    };
+    if (Array.isArray(pullRes.pulled_timeline) && pullRes.pulled_timeline.length > 0) {
+      syncSummary.pulled_timeline_count = pullRes.pulled_timeline.length;
+    }
+    if (Array.isArray(pullRes.skipped_timeline) && pullRes.skipped_timeline.length > 0) {
+      syncSummary.skipped_timeline_count = pullRes.skipped_timeline.length;
+    }
+    if (Array.isArray(pullRes.conflicts_resolved) && pullRes.conflicts_resolved.length > 0) {
+      syncSummary.conflicts_count = pullRes.conflicts_resolved.length;
+    }
+  }
+
+  let requestedCardId = args.card_id
+    ? assertSafeSegment(args.card_id, 'card_id')
+    : (indexData?.active_card || 'starter-disc');
+
+  let cardDir = null;
+  let fallbackUsed = false;
+  let fallbackReason = null;
+
+  if (requestedCardId === 'starter-disc' || !hasVaultIndex) {
+    cardDir = ctx.starterDir;
+    if (!hasVaultIndex && requestedCardId !== 'starter-disc') {
+      fallbackUsed = true;
+      fallbackReason = 'vault_index_missing: fell back to built-in readonly starter-disc';
+      requestedCardId = 'starter-disc';
+    }
+  } else {
+    const candidateDir = assertWithinRoot(
+      ctx.vaultRoot,
+      path.join(ctx.vaultRoot, 'cards', requestedCardId)
+    );
+    const candidateManifestPath = path.join(candidateDir, 'card.json');
+    if (!fs.existsSync(candidateManifestPath)) {
+      fallbackUsed = true;
+      fallbackReason = `card_not_found(${requestedCardId}): fell back to built-in readonly starter-disc`;
+      cardDir = ctx.starterDir;
+      requestedCardId = 'starter-disc';
+    } else {
+      const candidateManifest = readJsonFile(candidateManifestPath);
+      if (!isPlayerCompatible(candidateManifest.min_player_version, PLAYER_VERSION)) {
+        fallbackUsed = true;
+        fallbackReason = `incompatible_min_player_version: card "${requestedCardId}" requires ${candidateManifest.min_player_version}, player is ${PLAYER_VERSION}; fell back to readonly starter-disc`;
+        cardDir = ctx.starterDir;
+        requestedCardId = 'starter-disc';
+      } else {
+        cardDir = candidateDir;
+      }
+    }
+  }
+
+  const cardManifest = readJsonFile(path.join(cardDir, 'card.json'));
+  const corePath = path.join(cardDir, 'profile', 'core.md');
+  const stylePath = path.join(cardDir, 'profile', 'style_examples.md');
+  const coreMd = fs.existsSync(corePath) ? fs.readFileSync(corePath, 'utf8') : '';
+  const styleMd = fs.existsSync(stylePath) ? fs.readFileSync(stylePath, 'utf8') : '';
+  const timeline = readTimelineEntries(cardDir, 5);
+  const stagingCount = countStagingItems(ctx.vaultRoot);
+  const shortSha = computeCardShortSha(cardDir);
+
+  let boxContent = null;
+  let loadedBox = '待判';
+  if (args.box) {
+    const safeBox = assertSafeSegment(args.box, 'box');
+    const boxFile = path.join(cardDir, 'boxes', `${safeBox}.md`);
+    if (fs.existsSync(boxFile)) {
+      boxContent = fs.readFileSync(boxFile, 'utf8');
+      loadedBox = safeBox;
+    }
+  }
+
+  const receipt = `[LZH-hub 已挂盘] 通道=${channel} | 卡=${cardManifest.card_id} | 版本=${cardManifest.version}@${shortSha} | 盒=${loadedBox} | 日记=${timeline.totalActive}/${timeline.latestFile} | 待生效=${stagingCount}`;
+
+  const boxesList = Array.isArray(cardManifest.boxes) ? cardManifest.boxes : [];
+  const result = {
+    ok: true,
+    receipt,
+    channel,
+    card_id: cardManifest.card_id,
+    staging_count: stagingCount,
+    core_md: coreMd,
+    style_examples_md: styleMd,
+    timeline_active_count: timeline.totalActive,
+    recent_timeline: timeline.entries,
+  };
+  if (fallbackUsed) result.fallback_used = true;
+  if (cardManifest.readonly) result.readonly = true;
+  if (boxesList.length > 0) result.manifest = { boxes: boxesList };
+  if (syncSummary) result.sync_summary = syncSummary;
+  if (fallbackReason) result.fallback_reason = fallbackReason;
+  if (boxContent !== null) {
+    result.loaded_box = loadedBox;
+    result.box_content = boxContent;
+  }
+  const baseBytes = Buffer.byteLength(JSON.stringify(result), 'utf8');
+  let maxSummaryBytes = boxContent !== null ? 500 : Math.min(500, Math.max(0, 9600 - baseBytes - 24));
+  let handoffSummary = extractHandoffSummary(cardDir, maxSummaryBytes);
+  if (handoffSummary) {
+    result.handoff_summary = handoffSummary;
+    let totalBytes = Buffer.byteLength(JSON.stringify(result), 'utf8');
+    if (boxContent === null && totalBytes > 9600 && maxSummaryBytes > 40) {
+      maxSummaryBytes = Math.max(0, maxSummaryBytes - (totalBytes - 9600) - 8);
+      handoffSummary = extractHandoffSummary(cardDir, maxSummaryBytes);
+      if (handoffSummary) result.handoff_summary = handoffSummary;
+      else delete result.handoff_summary;
+    }
+  }
+  return result;
+}
+
+function handleListCards(ctx) {
+  const indexPath = path.join(ctx.vaultRoot, 'hub.index.json');
+  const indexData = fs.existsSync(indexPath) ? readJsonFile(indexPath) : null;
+  const activeCard = indexData?.active_card || 'starter-disc';
+
+  const starterManifest = readJsonFile(path.join(ctx.starterDir, 'card.json'));
+  const vaultCards = [];
+  const cardsRoot = path.join(ctx.vaultRoot, 'cards');
+  if (fs.existsSync(cardsRoot)) {
+    for (const entry of fs.readdirSync(cardsRoot)) {
+      const cardDir = path.join(cardsRoot, entry);
+      const mPath = path.join(cardDir, 'card.json');
+      if (fs.statSync(cardDir).isDirectory() && fs.existsSync(mPath)) {
+        const m = readJsonFile(mPath);
+        vaultCards.push({
+          card_id: m.card_id || entry,
+          display_name: m.display_name || entry,
+          version: m.version,
+          min_player_version: m.min_player_version,
+          compatible: isPlayerCompatible(m.min_player_version, PLAYER_VERSION),
+          readonly: Boolean(m.readonly),
+          active: (m.card_id || entry) === activeCard,
+        });
+      }
+    }
+  }
+
+  const templates = [];
+  if (fs.existsSync(ctx.templatesDir)) {
+    for (const entry of fs.readdirSync(ctx.templatesDir)) {
+      const tDir = path.join(ctx.templatesDir, entry);
+      if (fs.statSync(tDir).isDirectory()) {
+        templates.push(entry);
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    player_version: PLAYER_VERSION,
+    vault_root: ctx.vaultRoot,
+    active_card: activeCard,
+    default_starter: {
+      card_id: starterManifest.card_id,
+      display_name: starterManifest.display_name,
+      version: starterManifest.version,
+      readonly: true,
+      active: activeCard === 'starter-disc',
+    },
+    vault_cards: vaultCards,
+    templates,
+  };
+}
+
+function handleSwitchCard(ctx, args = {}) {
+  const targetId = assertSafeSegment(args.card_id, 'card_id');
+  const indexPath = assertWithinRoot(ctx.vaultRoot, path.join(ctx.vaultRoot, 'hub.index.json'));
+  if (!fs.existsSync(indexPath)) {
+    throw new Error('VAULT_INDEX_NOT_FOUND: hub.index.json does not exist in vault');
+  }
+  const indexData = readJsonFile(indexPath);
+
+  let targetManifest;
+  if (targetId === 'starter-disc') {
+    targetManifest = readJsonFile(path.join(ctx.starterDir, 'card.json'));
+  } else {
+    const targetDir = assertWithinRoot(ctx.vaultRoot, path.join(ctx.vaultRoot, 'cards', targetId));
+    const mPath = path.join(targetDir, 'card.json');
+    if (!fs.existsSync(mPath)) {
+      throw new Error(`CARD_NOT_FOUND: ${targetId}`);
+    }
+    targetManifest = readJsonFile(mPath);
+  }
+
+  if (!isPlayerCompatible(targetManifest.min_player_version, PLAYER_VERSION)) {
+    throw new Error(
+      `INCOMPATIBLE_CARD_VERSION: "${targetId}" requires ${targetManifest.min_player_version}, player is ${PLAYER_VERSION}`
+    );
+  }
+
+  const previousCard = indexData.active_card;
+  indexData.active_card = targetId;
+  indexData.updated_at = formatNowLocal().iso;
+  const serialized = JSON.stringify(indexData, null, 2) + '\n';
+  writeUtf8NoBom(indexPath, serialized);
+  const readbackSha = sha256Text(fs.readFileSync(indexPath, 'utf8'));
+
+  return {
+    ok: true,
+    previous_card: previousCard,
+    active_card: targetId,
+    index_sha256: readbackSha,
+  };
+}
+
+function handleAppendTimeline(ctx, args = {}) {
+  const indexPath = path.join(ctx.vaultRoot, 'hub.index.json');
+  const indexData = fs.existsSync(indexPath) ? readJsonFile(indexPath) : null;
+  const cardId = args.card_id
+    ? assertSafeSegment(args.card_id, 'card_id')
+    : (indexData?.active_card || 'starter-disc');
+
+  assertNotStarterTarget(ctx.pluginRoot, null, cardId);
+
+  const cardDir = assertWithinRoot(ctx.vaultRoot, path.join(ctx.vaultRoot, 'cards', cardId));
+  assertNotStarterTarget(ctx.pluginRoot, cardDir, cardId);
+
+  const manifestPath = path.join(cardDir, 'card.json');
+  if (!fs.existsSync(manifestPath)) {
+    throw new Error(`CARD_NOT_FOUND: ${cardId}`);
+  }
+  const manifest = readJsonFile(manifestPath);
+  if (manifest.readonly === true) {
+    throw new Error(`READONLY_CARD_LOCK: card "${cardId}" is readonly`);
+  }
+
+  const entryType = String(args.type || '').trim();
+  if (!TIMELINE_TYPES.has(entryType)) {
+    throw new Error(`INVALID_TIMELINE_TYPE: "${entryType}" not in [${[...TIMELINE_TYPES].join('|')}]`);
+  }
+
+  const author = assertSafeSegment(String(args.author || 'AI'), 'author').replace(/\s+/g, '');
+  const shortTitle = assertSafeSegment(String(args.short_title || ''), 'short_title').replace(/\s+/g, '');
+  const obsoletes = String(args.obsoletes || '无').trim() || '无';
+  const quote = String(args.quote || '').trim();
+  const change = String(args.change || '').trim();
+  if (!quote || !change) {
+    throw new Error('MISSING_FIELDS: quote and change are required');
+  }
+
+  const combined = `${author}\n${shortTitle}\n${obsoletes}\n${quote}\n${change}`;
+  const privacyHits = scanPrivacyAndSecrets(combined);
+  if (privacyHits.length > 0) {
+    throw new Error(`PRIVACY_OR_SECRET_BLOCKED: detected [${privacyHits.join(', ')}]`);
+  }
+
+  const now = formatNowLocal();
+  const timelineDir = assertWithinRoot(ctx.vaultRoot, path.join(cardDir, 'timeline'));
+  fs.mkdirSync(timelineDir, { recursive: true });
+
+  let filename = `${now.fileStamp}_${author}_${shortTitle}.md`;
+  let fullPath = assertWithinRoot(ctx.vaultRoot, path.join(timelineDir, filename));
+  if (fs.existsSync(fullPath)) {
+    filename = `${now.idStamp}_${author}_${shortTitle}.md`;
+    fullPath = assertWithinRoot(ctx.vaultRoot, path.join(timelineDir, filename));
+  }
+  if (fs.existsSync(fullPath)) {
+    throw new Error(`APPEND_ONLY_CONFLICT: file already exists (${filename})`);
+  }
+
+  const content = [
+    `时间：${now.dateTime}`,
+    `类型：${entryType}`,
+    `作废旧条：${obsoletes}`,
+    `原话：${quote}`,
+    `怎么改：${change}`,
+    '',
+  ].join('\n');
+
+  writeUtf8NoBom(fullPath, content);
+  const readback = fs.readFileSync(fullPath, 'utf8');
+
+  return {
+    ok: true,
+    card_id: cardId,
+    filename,
+    path: fullPath,
+    sha256: sha256Text(readback),
+    content: readback,
+  };
+}
+
+function copyDirRecursive(srcDir, dstDir) {
+  let fileCount = 0;
+  fs.mkdirSync(dstDir, { recursive: true });
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    const srcPath = path.join(srcDir, entry.name);
+    const dstPath = path.join(dstDir, entry.name);
+    if (entry.isDirectory()) {
+      fileCount += copyDirRecursive(srcPath, dstPath);
+    } else if (entry.isFile()) {
+      fs.copyFileSync(srcPath, dstPath);
+      fileCount += 1;
+    }
+  }
+  return fileCount;
+}
+
+function handleMigrateFromStarter(ctx, args = {}) {
+  const newCardId = assertSafeSegment(args.new_card_id, 'new_card_id');
+  if (!/^[a-zA-Z0-9_-]+$/.test(newCardId)) {
+    throw new Error('INVALID_CARD_ID: only [a-zA-Z0-9_-] allowed');
+  }
+  if (newCardId === 'starter-disc') {
+    throw new Error('READONLY_STARTER_LOCK: new_card_id cannot be starter-disc');
+  }
+
+  let targetVault = ctx.vaultRoot;
+  if (args.target_vault_path) {
+    const expanded = path.resolve(expandHome(args.target_vault_path));
+    if (String(args.target_vault_path).includes('..')) {
+      throw new Error('PATH_TRAVERSAL_BLOCKED: target_vault_path cannot contain ..');
+    }
+    assertNotStarterTarget(ctx.pluginRoot, expanded);
+    targetVault = expanded;
+  }
+
+  const destCardDir = assertWithinRoot(targetVault, path.join(targetVault, 'cards', newCardId));
+  assertNotStarterTarget(ctx.pluginRoot, destCardDir, newCardId);
+  if (fs.existsSync(destCardDir)) {
+    throw new Error(`CARD_ALREADY_EXISTS: ${newCardId}`);
+  }
+
+  const starterManifestBeforeSha = sha256Buffer(
+    fs.readFileSync(path.join(ctx.starterDir, 'card.json'))
+  );
+  const copiedFiles = copyDirRecursive(ctx.starterDir, destCardDir);
+
+  const now = formatNowLocal();
+  const newManifestPath = path.join(destCardDir, 'card.json');
+  const newManifest = readJsonFile(newManifestPath);
+  newManifest.card_id = newCardId;
+  newManifest.display_name = args.display_name || `${newCardId} 个人工作卡`;
+  newManifest.owner = args.owner || 'user';
+  newManifest.version = PLAYER_VERSION;
+  newManifest.min_player_version = PLAYER_VERSION;
+  newManifest.readonly = false;
+  newManifest.migrated_from = `starter-disc/${PLAYER_VERSION}`;
+  newManifest.created_at = now.iso;
+  newManifest.budget = { ...(newManifest.budget || {}), core_max_rules: 30 };
+  writeUtf8NoBom(newManifestPath, JSON.stringify(newManifest, null, 2) + '\n');
+
+  const indexPath = assertWithinRoot(targetVault, path.join(targetVault, 'hub.index.json'));
+  let indexData;
+  if (fs.existsSync(indexPath)) {
+    indexData = readJsonFile(indexPath);
+  } else {
+    indexData = {
+      schema_version: `lzh-vault/${PLAYER_VERSION}`,
+      version: PLAYER_VERSION,
+      min_player_version: PLAYER_VERSION,
+      active_card: newCardId,
+      fallback_card: 'starter-disc',
+      cards: [],
+      updated_at: now.iso,
+      updated_by: 'migrate_from_starter',
+    };
+  }
+  if (!Array.isArray(indexData.cards)) indexData.cards = [];
+  const existsIdx = indexData.cards.findIndex((c) => c.card_id === newCardId);
+  const cardEntry = {
+    card_id: newCardId,
+    path: `cards/${newCardId}`,
+    schema_version: newManifest.schema_version,
+    version: newManifest.version,
+    min_player_version: newManifest.min_player_version,
+    readonly: false,
+    migrated_from: newManifest.migrated_from,
+    tags: ['migrated-from-starter'],
+  };
+  if (existsIdx >= 0) indexData.cards[existsIdx] = cardEntry;
+  else indexData.cards.push(cardEntry);
+  if (args.activate === true) {
+    indexData.active_card = newCardId;
+  }
+  indexData.updated_at = now.iso;
+  writeUtf8NoBom(indexPath, JSON.stringify(indexData, null, 2) + '\n');
+
+  const starterManifestAfterSha = sha256Buffer(
+    fs.readFileSync(path.join(ctx.starterDir, 'card.json'))
+  );
+
+  return {
+    ok: true,
+    new_card_id: newCardId,
+    card_dir: destCardDir,
+    copied_files: copiedFiles,
+    migrated_from: newManifest.migrated_from,
+    starter_unchanged: starterManifestBeforeSha === starterManifestAfterSha,
+    starter_manifest_sha256: starterManifestAfterSha,
+  };
+}
+
+function normalizeCoreRulesInput(coreRules, displayName) {
+  let items = [];
+  if (Array.isArray(coreRules)) {
+    items = coreRules.map((r) => String(r ?? '').trim()).filter(Boolean);
+    if (items.length < 1 || items.length > 30) {
+      throw new Error(`INVALID_CORE_RULES: core_rules array must have 1..30 items (got ${items.length})`);
+    }
+    const numberedLines = items.map((item, idx) => {
+      const stripped = item.replace(/^\d+\.\s+/, '').trim();
+      if (!stripped) {
+        throw new Error(`INVALID_CORE_RULES: rule #${idx + 1} is empty`);
+      }
+      if (/\r?\n\d+\.\s+/.test(stripped)) {
+        throw new Error('INVALID_CORE_RULES: single rule item must not smuggle extra numbered rules');
+      }
+      return `${idx + 1}. ${stripped.replace(/\r?\n+/g, ' ')}`;
+    });
+    return {
+      ruleCount: numberedLines.length,
+      markdown: `# 个人宪章（${displayName}，硬限 ≤30 条）\n\n${numberedLines.join('\n')}\n`,
+    };
+  }
+
+  if (typeof coreRules === 'string' && coreRules.trim()) {
+    const clean = coreRules.replace(/\r\n/g, '\n').trim();
+    const lines = clean.split('\n').map((l) => l.trim()).filter(Boolean);
+    const alreadyNumbered = lines.filter((l) => /^\d+\.\s+/.test(l));
+    if (alreadyNumbered.length > 0) {
+      if (alreadyNumbered.length < 1 || alreadyNumbered.length > 30) {
+        throw new Error(`INVALID_CORE_RULES: numbered rules must be 1..30 (got ${alreadyNumbered.length})`);
+      }
+      return {
+        ruleCount: alreadyNumbered.length,
+        markdown: clean.endsWith('\n') ? clean : `${clean}\n`,
+      };
+    }
+    const rawRules = lines.filter((l) => !l.startsWith('#') && !l.startsWith('>'));
+    if (rawRules.length < 1 || rawRules.length > 30) {
+      throw new Error(`INVALID_CORE_RULES: rules must be 1..30 lines (got ${rawRules.length})`);
+    }
+    const numbered = rawRules.map((l, idx) => `${idx + 1}. ${l.replace(/^[-*•]\s+/, '').trim()}`);
+    return {
+      ruleCount: numbered.length,
+      markdown: `# 个人宪章（${displayName}，硬限 ≤30 条）\n\n${numbered.join('\n')}\n`,
+    };
+  }
+
+  throw new Error('INVALID_CORE_RULES: core_rules must be a non-empty array (1..30) or string');
+}
+
+function handleCreateCard(ctx, args = {}) {
+  const rawCardId = assertSafeSegment(args.card_id, 'card_id');
+  if (!/^[a-z0-9][a-z0-9-_]{1,31}$/.test(rawCardId)) {
+    throw new Error('INVALID_CARD_ID: must match ^[a-z0-9][a-z0-9-_]{1,31}$');
+  }
+  if (rawCardId === 'starter-disc') {
+    throw new Error('READONLY_STARTER_LOCK: cannot overwrite built-in starter-disc');
+  }
+
+  const displayName = String(args.display_name || '').trim();
+  if (!displayName) {
+    throw new Error('MISSING_FIELDS: display_name is required');
+  }
+  if (/[\r\n\0]/.test(displayName)) {
+    throw new Error('INVALID_DISPLAY_NAME: display_name cannot contain newlines or null bytes');
+  }
+  const owner = String(args.owner || 'user').trim() || 'user';
+  if (/[\r\n\0]/.test(owner)) {
+    throw new Error('INVALID_OWNER: owner cannot contain newlines or null bytes');
+  }
+  const boxesTemplate = args.boxes_template === undefined ? 'none' : String(args.boxes_template).trim();
+  if (boxesTemplate !== 'none' && boxesTemplate !== 'planner-4box') {
+    throw new Error(`INVALID_BOXES_TEMPLATE: "${boxesTemplate}" must be "none" or "planner-4box"`);
+  }
+  const activate = Boolean(args.activate);
+
+  const { ruleCount, markdown: coreMd } = normalizeCoreRulesInput(args.core_rules, displayName);
+  const numberedCheck = coreMd.split(/\r?\n/).filter((l) => /^\d+\.\s+/.test(l.trim())).length;
+  if (numberedCheck < 1 || numberedCheck > 30) {
+    throw new Error(`INVALID_CORE_RULES: parsed rule count ${numberedCheck} out of 1..30 range`);
+  }
+
+  const styleMd =
+    typeof args.style_examples_md === 'string' && args.style_examples_md.trim()
+      ? args.style_examples_md.replace(/\r\n/g, '\n').trimEnd() + '\n'
+      : `# 风格与回复样张（${displayName}）\n\n> 按需补充正反样张。\n`;
+
+  const termsMd =
+    typeof args.terms_md === 'string' && args.terms_md.trim()
+      ? args.terms_md.replace(/\r\n/g, '\n').trimEnd() + '\n'
+      : `# 常用术语与指代（${displayName}）\n\n| 口语/缩写 | 实际指代 | 备注 |\n|---|---|---|\n`;
+
+  // Enforce 0 privacy/secret hits across ALL inputs
+  const allInputText = [rawCardId, displayName, owner, coreMd, styleMd, termsMd].join('\n');
+  const privacyHits = scanPrivacyAndSecrets(allInputText);
+  if (privacyHits.length > 0) {
+    throw new Error(`PRIVACY_OR_SECRET_BLOCKED: detected [${privacyHits.join(', ')}]`);
+  }
+
+  const cardsRoot = assertWithinRoot(ctx.vaultRoot, path.join(ctx.vaultRoot, 'cards'));
+  const destCardDir = assertWithinRoot(ctx.vaultRoot, path.join(cardsRoot, rawCardId));
+  assertNotStarterTarget(ctx.pluginRoot, destCardDir, rawCardId);
+  if (fs.existsSync(destCardDir)) {
+    throw new Error(`CARD_ALREADY_EXISTS: ${rawCardId}`);
+  }
+
+  const indexPath = assertWithinRoot(ctx.vaultRoot, path.join(ctx.vaultRoot, 'hub.index.json'));
+  const existingIndex = fs.existsSync(indexPath) ? readJsonFile(indexPath) : null;
+  if (existingIndex && Array.isArray(existingIndex.cards) && existingIndex.cards.some((c) => c.card_id === rawCardId)) {
+    throw new Error(`CARD_ALREADY_EXISTS: ${rawCardId} already registered in hub.index.json`);
+  }
+
+  const now = formatNowLocal();
+  const hasBoxes = boxesTemplate === 'planner-4box';
+  const manifestObj = {
+    schema_version: `lzh-card/${PLAYER_VERSION}`,
+    card_id: rawCardId,
+    display_name: displayName,
+    owner,
+    version: PLAYER_VERSION,
+    min_player_version: PLAYER_VERSION,
+    readonly: false,
+    has_boxes: hasBoxes,
+    boxes: hasBoxes ? ['order', 'verify', 'research', 'output'] : [],
+    partitions: {
+      profile: 'profile/',
+      models: 'models/',
+      timeline: 'timeline/',
+      evals: 'evals/',
+      ...(hasBoxes ? { boxes: 'boxes/' } : {}),
+    },
+    budget: {
+      core_max_rules: 30,
+      recent_timeline_read: 5,
+      distill_trigger_entries: 30,
+      archive_idle_days: 90,
+    },
+    created_at: now.iso,
+    created_by: 'create_card',
+  };
+
+  const routingSrc = path.join(ctx.starterDir, 'models', 'routing_profile.json');
+  const examSrc = path.join(ctx.starterDir, 'evals', 'exam_100.md');
+  const routingText = fs.existsSync(routingSrc)
+    ? fs.readFileSync(routingSrc, 'utf8')
+    : JSON.stringify({ schema_version: `lzh-models/${PLAYER_VERSION}`, version: PLAYER_VERSION, min_player_version: PLAYER_VERSION, observed_profiles: [] }, null, 2) + '\n';
+  const examText = fs.existsSync(examSrc)
+    ? fs.readFileSync(examSrc, 'utf8')
+    : '# 三层混合活尺子通用基准卷（100 分制）\n\n> 过线标准：总分 >= 90 且红线失误 = 0。\n';
+
+  const scoreLogText = [
+    `# 独立裁判跑分台账（${rawCardId}）`,
+    '',
+    '> 严禁自评：`scorer` 必须为独立于 `tested_model` 的裁判；通过门槛：总分 ≥ 90 且红线失误 = 0。',
+    '',
+    '| 日期 | 卡名 | 版本 | 被测模型 (`tested_model`) | 独立裁判 (`scorer`) | 总分 | 红线失误 | 判定 | 备注 |',
+    '|---|---|---|---|---|---|---|---|---|',
+    '',
+  ].join('\n');
+
+  const timelineReadmeText = [
+    `# ${rawCardId} 成长日记区（只增不改）`,
+    '',
+    '- 每天/每次纠正与踩坑按「一条一文件、只增不改」写入本目录：',
+    '  - 文件名：`YYYYMMDD-HHMM_<记录者>_<四字短题>.md`',
+    '  - 固定 5 字段：`时间：` / `类型：` / `作废旧条：` / `原话：` / `怎么改：`',
+    '- 每次开工读取最近 5 条未作废日记；满 30 条调用 `stage_distill` 聚合蒸馏进 `staging/`。',
+    '',
+  ].join('\n');
+
+  const handoffText = [
+    `# 跨 Agent 活态交接单（${rawCardId}，严格 ≤60 行）`,
+    '',
+    '## 交接元信息',
+    `- 时间：${now.dateTime}`,
+    '- 上一宿主与模型：create_card 初始化',
+    '- 所在设备：本机',
+    '',
+    '## 当前目标',
+    `- 使用 ${displayName}（${rawCardId}）开展协作任务。`,
+    '',
+    '## 已完成项',
+    '- 已通过 create_card 原子生成标准四分区与独立考卷台账。',
+    '',
+    '## 已踩死路（下个 AI 勿重复踩坑）',
+    '- 禁写入隐私密钥、证件号或未脱敏手机号；改宪章须走 stage_distill 与双闸 promote_staging。',
+    '',
+    '## 下一个 AI 接手第一步',
+    '- 调用 read_active_card 核对动态回执与当前宪章规则后开工。',
+    '',
+  ].join('\n');
+
+  fs.mkdirSync(cardsRoot, { recursive: true });
+  const tmpStageDir = assertWithinRoot(
+    ctx.vaultRoot,
+    path.join(cardsRoot, `.tmp_create_${rawCardId}_${now.idStamp}_${crypto.randomBytes(3).toString('hex')}`)
+  );
+
+  let promotedCardDir = false;
+  try {
+    const manifestJsonStr = JSON.stringify(manifestObj, null, 2) + '\n';
+    writeUtf8NoBom(path.join(tmpStageDir, 'card.json'), manifestJsonStr);
+    writeUtf8NoBom(path.join(tmpStageDir, 'profile', 'core.md'), coreMd);
+    writeUtf8NoBom(path.join(tmpStageDir, 'profile', 'style_examples.md'), styleMd);
+    writeUtf8NoBom(path.join(tmpStageDir, 'profile', 'terms.md'), termsMd);
+    writeUtf8NoBom(path.join(tmpStageDir, 'timeline', 'README.md'), timelineReadmeText);
+    writeUtf8NoBom(path.join(tmpStageDir, 'timeline', 'HANDOFF.md'), handoffText);
+    writeUtf8NoBom(path.join(tmpStageDir, 'models', 'routing_profile.json'), routingText);
+    writeUtf8NoBom(path.join(tmpStageDir, 'evals', 'exam_100.md'), examText);
+    writeUtf8NoBom(path.join(tmpStageDir, 'evals', 'score_log.md'), scoreLogText);
+
+    if (hasBoxes) {
+      const tplDir = resolveTemplateDir(ctx.pluginRoot, 'planner-4box');
+      if (!fs.existsSync(tplDir)) {
+        throw new Error(`TEMPLATE_NOT_FOUND: planner-4box (${tplDir})`);
+      }
+      const dstBoxes = path.join(tmpStageDir, 'boxes');
+      fs.mkdirSync(dstBoxes, { recursive: true });
+      for (const entry of fs.readdirSync(tplDir, { withFileTypes: true })) {
+        if (!entry.isFile() || entry.name.toLowerCase() === 'readme.md') continue;
+        fs.copyFileSync(path.join(tplDir, entry.name), path.join(dstBoxes, entry.name));
+      }
+    }
+
+    // Atomic move into cards/<card_id>
+    fs.renameSync(tmpStageDir, destCardDir);
+    promotedCardDir = true;
+
+    const indexData = existingIndex
+      ? JSON.parse(JSON.stringify(existingIndex))
+      : {
+          schema_version: `lzh-vault/${PLAYER_VERSION}`,
+          version: PLAYER_VERSION,
+          min_player_version: PLAYER_VERSION,
+          active_card: activate ? rawCardId : 'starter-disc',
+          fallback_card: 'starter-disc',
+          cards: [],
+          updated_at: now.iso,
+          updated_by: 'create_card',
+        };
+    if (!Array.isArray(indexData.cards)) indexData.cards = [];
+    indexData.cards.push({
+      card_id: rawCardId,
+      path: `cards/${rawCardId}`,
+      schema_version: manifestObj.schema_version,
+      version: PLAYER_VERSION,
+      min_player_version: PLAYER_VERSION,
+      readonly: false,
+      has_boxes: hasBoxes,
+      tags: hasBoxes ? ['created-by-mcp', 'planner-4box'] : ['created-by-mcp'],
+    });
+    if (activate) {
+      indexData.active_card = rawCardId;
+    }
+    indexData.updated_at = now.iso;
+    indexData.updated_by = 'create_card';
+
+    const indexSerialized = JSON.stringify(indexData, null, 2) + '\n';
+    writeUtf8NoBom(indexPath, indexSerialized);
+
+    // Readback SHA-256 verification
+    const cardJsonSha = sha256Text(fs.readFileSync(path.join(destCardDir, 'card.json'), 'utf8'));
+    const coreSha = sha256Text(fs.readFileSync(path.join(destCardDir, 'profile', 'core.md'), 'utf8'));
+    const indexReadbackSha = sha256Text(fs.readFileSync(indexPath, 'utf8'));
+    if (cardJsonSha !== sha256Text(manifestJsonStr) || coreSha !== sha256Text(coreMd) || indexReadbackSha !== sha256Text(indexSerialized)) {
+      throw new Error('READBACK_SHA_MISMATCH: create_card verification failed');
+    }
+
+    return {
+      ok: true,
+      card_id: rawCardId,
+      display_name: displayName,
+      card_dir: destCardDir,
+      rule_count: ruleCount,
+      boxes_template: boxesTemplate,
+      activated: activate,
+      active_card: indexData.active_card,
+      card_short_sha: computeCardShortSha(destCardDir),
+      card_json_sha256: cardJsonSha,
+      core_md_sha256: coreSha,
+      index_sha256: indexReadbackSha,
+    };
+  } catch (err) {
+    if (fs.existsSync(tmpStageDir)) {
+      fs.rmSync(tmpStageDir, { recursive: true, force: true });
+    }
+    if (promotedCardDir && fs.existsSync(destCardDir)) {
+      fs.rmSync(destCardDir, { recursive: true, force: true });
+    }
+    throw err;
+  }
+}
+
+function handleRunExamCheck(ctx, args = {}) {
+  const indexPath = path.join(ctx.vaultRoot, 'hub.index.json');
+  const indexData = fs.existsSync(indexPath) ? readJsonFile(indexPath) : null;
+  const cardId = args.card_id
+    ? assertSafeSegment(args.card_id, 'card_id')
+    : (indexData?.active_card || 'starter-disc');
+
+  const isStarter = cardId === 'starter-disc';
+  const cardDir = isStarter
+    ? ctx.starterDir
+    : assertWithinRoot(ctx.vaultRoot, path.join(ctx.vaultRoot, 'cards', cardId));
+
+  const manifestPath = path.join(cardDir, 'card.json');
+  if (!fs.existsSync(manifestPath)) {
+    throw new Error(`CARD_NOT_FOUND: ${cardId}`);
+  }
+  const manifest = readJsonFile(manifestPath);
+  const examPath = path.join(cardDir, 'evals', 'exam_100.md');
+  const logPath = path.join(cardDir, 'evals', 'score_log.md');
+  const examMd = fs.existsSync(examPath) ? fs.readFileSync(examPath, 'utf8') : '';
+  const scoreLogMd = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8') : '';
+
+  if (!args.record_score) {
+    return {
+      ok: true,
+      mode: 'read_only',
+      card_id: manifest.card_id,
+      version: manifest.version,
+      exam_100_md: examMd,
+      score_log_md: scoreLogMd,
+    };
+  }
+
+  assertNotStarterTarget(ctx.pluginRoot, cardDir, cardId);
+  if (manifest.readonly === true) {
+    throw new Error(`READONLY_CARD_LOCK: cannot record exam score on readonly card "${cardId}"`);
+  }
+
+  const rec = args.record_score;
+  const testedModel = String(rec.tested_model || '').trim();
+  const scorer = String(rec.scorer || '').trim();
+  const scorerLower = scorer.toLowerCase();
+  if (!testedModel || !scorer) {
+    throw new Error('SELF_SCORING_FORBIDDEN: both tested_model and scorer must be non-empty');
+  }
+  if (
+    testedModel.toLowerCase() === scorerLower ||
+    ['self', 'same', 'auto', 'tested_model'].includes(scorerLower) ||
+    /^independent-session:\s*$/i.test(scorer)
+  ) {
+    throw new Error(
+      'SELF_SCORING_FORBIDDEN: scorer must be independent from tested_model (cross-model, independent-session:<label>, or user-manual)'
+    );
+  }
+
+  const totalScore = Number(rec.total_score);
+  const redlineErrors = Number(rec.redline_errors);
+  if (!Number.isFinite(totalScore) || totalScore < 0 || totalScore > 100) {
+    throw new Error('INVALID_SCORE: total_score must be between 0 and 100');
+  }
+  if (!Number.isFinite(redlineErrors) || redlineErrors < 0) {
+    throw new Error('INVALID_REDLINE_ERRORS: must be >= 0');
+  }
+
+  const notes = String(rec.notes || '无').replace(/\|/g, '｜').replace(/\r?\n/g, ' ');
+  const privacyHits = scanPrivacyAndSecrets(`${testedModel} ${scorer} ${notes}`);
+  if (privacyHits.length > 0) {
+    throw new Error(`PRIVACY_OR_SECRET_BLOCKED: detected [${privacyHits.join(', ')}]`);
+  }
+
+  const verdict = totalScore >= 90 && redlineErrors === 0 ? 'PASS' : 'FAIL';
+  const now = formatNowLocal();
+  const row = `| ${now.date} | ${manifest.card_id} | ${manifest.version} | ${testedModel} | ${scorer} | ${totalScore}/100 | ${redlineErrors} | ${verdict} | ${notes} |`;
+
+  const baseLog = scoreLogMd.endsWith('\n') || scoreLogMd === '' ? scoreLogMd : scoreLogMd + '\n';
+  const nextLog = baseLog + row + '\n';
+  writeUtf8NoBom(logPath, nextLog);
+  const readback = fs.readFileSync(logPath, 'utf8');
+
+  return {
+    ok: true,
+    mode: 'score_recorded',
+    card_id: manifest.card_id,
+    verdict,
+    recorded_row: row,
+    score_log_sha256: sha256Text(readback),
+  };
+}
+
+function handleUpdateHandoff(ctx, args = {}) {
+  const indexPath = path.join(ctx.vaultRoot, 'hub.index.json');
+  const indexData = fs.existsSync(indexPath) ? readJsonFile(indexPath) : null;
+  const cardId = args.card_id
+    ? assertSafeSegment(args.card_id, 'card_id')
+    : (indexData?.active_card || 'starter-disc');
+
+  assertNotStarterTarget(ctx.pluginRoot, null, cardId);
+
+  const cardDir = assertWithinRoot(ctx.vaultRoot, path.join(ctx.vaultRoot, 'cards', cardId));
+  assertNotStarterTarget(ctx.pluginRoot, cardDir, cardId);
+
+  const manifestPath = path.join(cardDir, 'card.json');
+  if (!fs.existsSync(manifestPath)) {
+    throw new Error(`CARD_NOT_FOUND: ${cardId}`);
+  }
+  const manifest = readJsonFile(manifestPath);
+  if (manifest.readonly === true) {
+    throw new Error(`READONLY_CARD_LOCK: card "${cardId}" is readonly`);
+  }
+
+  let body = '';
+  if (typeof args.content === 'string' && args.content.trim()) {
+    body = args.content.replace(/\r\n/g, '\n').trimEnd() + '\n';
+  } else if (args.goal || args.done || args.pitfalls || args.next_step) {
+    const now = formatNowLocal();
+    const hostModel = String(args.host_model || '未指定').trim();
+    const device = String(args.device || '本机').trim();
+    const goal = String(args.goal || '待补充').trim();
+    const done = String(args.done || '待补充').trim();
+    const pitfalls = String(args.pitfalls || '无').trim();
+    const nextStep = String(args.next_step || '待补充').trim();
+    body = [
+      `# 跨 Agent 活态交接单（${cardId}，严格 ≤60 行）`,
+      '',
+      '## 交接元信息',
+      `- 时间：${now.dateTime}`,
+      `- 上一宿主与模型：${hostModel}`,
+      `- 所在设备：${device}`,
+      '',
+      '## 当前目标',
+      `- ${goal}`,
+      '',
+      '## 已完成项',
+      `- ${done}`,
+      '',
+      '## 已踩死路（下个 AI 勿重复踩坑）',
+      `- ${pitfalls}`,
+      '',
+      '## 下一个 AI 接手第一步',
+      `- ${nextStep}`,
+      '',
+    ].join('\n');
+  } else {
+    throw new Error('MISSING_FIELDS: content (or structured goal/done/pitfalls/next_step) is required');
+  }
+
+  const lineCount = body.replace(/\n$/, '').split('\n').length;
+  if (lineCount > 60) {
+    throw new Error(`HANDOFF_LINES_EXCEEDED: ${lineCount} lines exceeds max 60 lines`);
+  }
+
+  const privacyHits = scanPrivacyAndSecrets(body);
+  if (privacyHits.length > 0) {
+    throw new Error(`PRIVACY_OR_SECRET_BLOCKED: detected [${privacyHits.join(', ')}]`);
+  }
+
+  const handoffPath = assertWithinRoot(ctx.vaultRoot, path.join(cardDir, 'timeline', 'HANDOFF.md'));
+  assertNotStarterTarget(ctx.pluginRoot, handoffPath, cardId);
+  writeUtf8NoBom(handoffPath, body);
+  const readback = fs.readFileSync(handoffPath, 'utf8');
+  const readbackSha = sha256Text(readback);
+
+  return {
+    ok: true,
+    card_id: cardId,
+    path: handoffPath,
+    lines: lineCount,
+    sha256: readbackSha,
+    handoff_summary: extractHandoffSummary(cardDir, 500),
+  };
+}
+
+function parseScoreLogPassingRecords(scoreLogMd, cardId) {
+  const matches = [];
+  for (const line of String(scoreLogMd || '').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('|') || !trimmed.endsWith('|')) continue;
+    const cols = trimmed.split('|').slice(1, -1).map((c) => c.trim());
+    if (cols.length < 8) continue;
+    if (cols[0] === '日期' || /^-+$/.test(cols[0])) continue;
+    const rowDate = cols[0];
+    const rowCard = cols[1];
+    const rowVersion = cols[2];
+    const testedModel = cols[3];
+    const scorer = cols[4];
+    const scoreRaw = cols[5];
+    const redlineRaw = cols[6];
+    const verdict = cols[7];
+    const notes = cols[8] || '';
+
+    if (rowCard !== cardId) continue;
+    const scorerLower = scorer.toLowerCase();
+    if (
+      !testedModel ||
+      !scorer ||
+      testedModel.toLowerCase() === scorerLower ||
+      ['self', 'same', 'auto', 'tested_model'].includes(scorerLower) ||
+      /^independent-session:\s*$/i.test(scorer)
+    ) {
+      continue;
+    }
+
+    const scoreMatch = scoreRaw.match(/^(\d+(?:\.\d+)?)(?:\s*\/\s*100)?$/);
+    const score = scoreMatch ? Number.parseFloat(scoreMatch[1]) : Number.NaN;
+    const redlineErrors = Number.parseFloat(redlineRaw);
+    if (
+      Number.isFinite(score) &&
+      score >= 90 &&
+      Number.isFinite(redlineErrors) &&
+      redlineErrors === 0 &&
+      verdict === 'PASS'
+    ) {
+      matches.push({
+        date: rowDate,
+        card_id: rowCard,
+        version: rowVersion,
+        tested_model: testedModel,
+        scorer,
+        total_score: score,
+        redline_errors: redlineErrors,
+        verdict,
+        notes,
+      });
+    }
+  }
+  return matches;
+}
+
+function handleStageDistill(ctx, args = {}) {
+  const indexPath = path.join(ctx.vaultRoot, 'hub.index.json');
+  const indexData = fs.existsSync(indexPath) ? readJsonFile(indexPath) : null;
+  const cardId = args.card_id
+    ? assertSafeSegment(args.card_id, 'card_id')
+    : (indexData?.active_card || 'starter-disc');
+
+  assertNotStarterTarget(ctx.pluginRoot, null, cardId);
+  const cardDir = assertWithinRoot(ctx.vaultRoot, path.join(ctx.vaultRoot, 'cards', cardId));
+  assertNotStarterTarget(ctx.pluginRoot, cardDir, cardId);
+
+  const manifestPath = path.join(cardDir, 'card.json');
+  if (!fs.existsSync(manifestPath)) {
+    throw new Error(`CARD_NOT_FOUND: ${cardId}`);
+  }
+  const manifest = readJsonFile(manifestPath);
+  if (manifest.readonly === true) {
+    throw new Error(`READONLY_CARD_LOCK: cannot distill readonly card "${cardId}"`);
+  }
+
+  const rawProposed = String(args.proposed_core_md || '').replace(/\r\n/g, '\n').trim();
+  if (!rawProposed) {
+    throw new Error('MISSING_FIELDS: proposed_core_md is required');
+  }
+  const proposedCoreMd = rawProposed + '\n';
+  const proposedRuleCount = proposedCoreMd
+    .split('\n')
+    .filter((l) => /^\d+\.\s+/.test(l.trim())).length;
+  if (proposedRuleCount < 1 || proposedRuleCount > 30) {
+    throw new Error(`INVALID_CORE_RULES: proposed_core_md must contain 1..30 numbered rules (got ${proposedRuleCount})`);
+  }
+
+  const summary = String(args.summary || '').trim();
+  if (!summary) {
+    throw new Error('MISSING_FIELDS: summary is required');
+  }
+
+  if (!Array.isArray(args.deletion_table) || args.deletion_table.length === 0) {
+    throw new Error('MISSING_DELETION_TABLE: non-empty deletion_table ([{item,action,reason}]) is required');
+  }
+  const deletionTable = args.deletion_table.map((row, idx) => {
+    const item = String(row?.item || '').trim();
+    const action = String(row?.action || '').trim();
+    const reason = String(row?.reason || '').trim();
+    if (!item || !action || !reason) {
+      throw new Error(`INVALID_DELETION_TABLE_ROW: row #${idx + 1} requires non-empty item, action, and reason`);
+    }
+    return {
+      item: item.replace(/\|/g, '｜').replace(/\r?\n+/g, ' '),
+      action: action.replace(/\|/g, '｜').replace(/\r?\n+/g, ' '),
+      reason: reason.replace(/\|/g, '｜').replace(/\r?\n+/g, ' '),
+    };
+  });
+
+  const compliance = evaluateCompliance('profile/core.md', proposedCoreMd);
+  if (!compliance.compliant) {
+    if (compliance.violations.some((v) => v.startsWith('privacy_or_secret_hit'))) {
+      throw new Error(`PRIVACY_OR_SECRET_BLOCKED: ${compliance.violations.join('; ')}`);
+    }
+    throw new Error(`PROPOSED_CORE_NONCOMPLIANT: ${compliance.violations.join('; ')}`);
+  }
+
+  const extraText = [summary, ...deletionTable.flatMap((r) => [r.item, r.action, r.reason])].join('\n');
+  const privacyHits = scanPrivacyAndSecrets(extraText);
+  if (privacyHits.length > 0) {
+    throw new Error(`PRIVACY_OR_SECRET_BLOCKED: detected [${privacyHits.join(', ')}]`);
+  }
+
+  const corePath = assertWithinRoot(ctx.vaultRoot, path.join(cardDir, 'profile', 'core.md'));
+  const currentCoreMd = fs.existsSync(corePath) ? fs.readFileSync(corePath, 'utf8') : '';
+  const baseCoreSha256 = sha256Text(currentCoreMd);
+  const proposedCoreSha256 = sha256Text(proposedCoreMd);
+
+  const timeline = readTimelineEntries(cardDir, 10000);
+  const scannedFiles = timeline.entries.map((e) => e.file);
+
+  const stagingDir = assertWithinRoot(ctx.vaultRoot, path.join(ctx.vaultRoot, 'staging'));
+  fs.mkdirSync(stagingDir, { recursive: true });
+  const now = formatNowLocal();
+  let stamp = now.idStamp;
+  let proposalBase = `proposal_${cardId}_${stamp}`;
+  if (
+    fs.existsSync(path.join(stagingDir, `${proposalBase}.md`)) ||
+    fs.existsSync(path.join(stagingDir, `${proposalBase}.meta.json`))
+  ) {
+    stamp = `${now.idStamp}_${crypto.randomBytes(2).toString('hex')}`;
+    proposalBase = `proposal_${cardId}_${stamp}`;
+  }
+
+  const proposalMdPath = assertWithinRoot(ctx.vaultRoot, path.join(stagingDir, `${proposalBase}.md`));
+  const proposalMetaPath = assertWithinRoot(ctx.vaultRoot, path.join(stagingDir, `${proposalBase}.meta.json`));
+
+  const deletionRowsMd = deletionTable
+    .map((r) => `| ${r.item} | ${r.action} | ${r.reason} |`)
+    .join('\n');
+  const timelineListMd = scannedFiles.length > 0
+    ? scannedFiles.map((f, i) => `${i + 1}. \`${f}\``).join('\n')
+    : '- （当前无未作废活跃日记）';
+
+  const proposalMd = [
+    `# 蒸馏提案：${proposalBase}（未经双闸严禁转正）`,
+    '',
+    `- 目标卡：\`${cardId}\``,
+    `- 生成时间：${now.dateTime}`,
+    `- 基准 \`core.md\` SHA-256：\`${baseCoreSha256}\``,
+    `- 拟转正 \`core.md\` SHA-256：\`${proposedCoreSha256}\`（共 ${proposedRuleCount} 条 / 上限 30）`,
+    `- 蒸馏摘要：${summary}`,
+    '',
+    `## 一、扫描未作废日记（共 ${timeline.totalActive} 条）`,
+    timelineListMd,
+    '',
+    '## 二、改版删除 / 变更对照表（必填）',
+    '| 目标条目 | 动作 | 理由 |',
+    '|---|---|---|',
+    deletionRowsMd,
+    '',
+    '## 三、拟转正 core.md 全文',
+    '```markdown',
+    proposedCoreMd.trimEnd(),
+    '```',
+    '',
+  ].join('\n');
+
+  const metaObj = {
+    schema_version: `lzh-staging-proposal/${PLAYER_VERSION}`,
+    version: PLAYER_VERSION,
+    proposal_id: proposalBase,
+    card_id: cardId,
+    created_at: now.iso,
+    summary,
+    scanned_timeline_count: timeline.totalActive,
+    scanned_timeline_files: scannedFiles,
+    base_core_sha256: baseCoreSha256,
+    proposed_core_sha256: proposedCoreSha256,
+    proposed_rule_count: proposedRuleCount,
+    deletion_table: deletionTable,
+    proposed_core_md: proposedCoreMd,
+    proposal_file: `${proposalBase}.md`,
+    meta_file: `${proposalBase}.meta.json`,
+  };
+  const metaJsonStr = JSON.stringify(metaObj, null, 2) + '\n';
+
+  writeUtf8NoBom(proposalMdPath, proposalMd);
+  writeUtf8NoBom(proposalMetaPath, metaJsonStr);
+
+  const mdReadbackSha = sha256Text(fs.readFileSync(proposalMdPath, 'utf8'));
+  const metaReadbackSha = sha256Text(fs.readFileSync(proposalMetaPath, 'utf8'));
+  if (mdReadbackSha !== sha256Text(proposalMd) || metaReadbackSha !== sha256Text(metaJsonStr)) {
+    throw new Error('READBACK_SHA_MISMATCH: failed verifying staged proposal files');
+  }
+
+  return {
+    ok: true,
+    proposal_id: proposalBase,
+    card_id: cardId,
+    proposal_path: proposalMdPath,
+    meta_path: proposalMetaPath,
+    scanned_timeline_count: timeline.totalActive,
+    proposed_rule_count: proposedRuleCount,
+    base_core_sha256: baseCoreSha256,
+    proposed_core_sha256: proposedCoreSha256,
+    proposal_md_sha256: mdReadbackSha,
+    meta_json_sha256: metaReadbackSha,
+    staging_count: countStagingItems(ctx.vaultRoot),
+  };
+}
+
+function handlePromoteStaging(ctx, args = {}) {
+  const rawInput = String(args.proposal_file || args.proposal_id || '').trim();
+  if (!rawInput) {
+    throw new Error('MISSING_FIELDS: proposal_file (or proposal_id) is required');
+  }
+  const normalizedRel = assertSafeRelativePath(rawInput).replace(/^staging\//i, '');
+  if (!normalizedRel || normalizedRel.includes('/')) {
+    throw new Error(`PATH_TRAVERSAL_BLOCKED: proposal must reside directly inside staging/ ("${rawInput}")`);
+  }
+  const safeBaseName = assertSafeSegment(normalizedRel, 'proposal_file');
+  if (safeBaseName.toLowerCase() === 'readme.md') {
+    throw new Error('INVALID_PROPOSAL: cannot promote staging/README.md');
+  }
+
+  const baseStem = safeBaseName.replace(/\.meta\.json$/i, '').replace(/\.md$/i, '');
+  const stagingDir = assertWithinRoot(ctx.vaultRoot, path.join(ctx.vaultRoot, 'staging'));
+  const proposalMdPath = assertWithinRoot(ctx.vaultRoot, path.join(stagingDir, `${baseStem}.md`));
+  const proposalMetaPath = assertWithinRoot(ctx.vaultRoot, path.join(stagingDir, `${baseStem}.meta.json`));
+
+  if (!fs.existsSync(proposalMdPath) || !fs.existsSync(proposalMetaPath)) {
+    throw new Error(`PROPOSAL_NOT_FOUND: missing ${baseStem}.md or ${baseStem}.meta.json in staging/`);
+  }
+
+  const meta = readJsonFile(proposalMetaPath);
+  const cardId = assertSafeSegment(meta.card_id, 'card_id');
+  if (args.card_id && assertSafeSegment(args.card_id, 'card_id') !== cardId) {
+    throw new Error(`CARD_ID_MISMATCH: proposal is for "${cardId}", got "${args.card_id}"`);
+  }
+
+  // Gate 1: Readonly starter-disc & card lock
+  assertNotStarterTarget(ctx.pluginRoot, null, cardId);
+  const cardDir = assertWithinRoot(ctx.vaultRoot, path.join(ctx.vaultRoot, 'cards', cardId));
+  assertNotStarterTarget(ctx.pluginRoot, cardDir, cardId);
+  const manifestPath = path.join(cardDir, 'card.json');
+  if (!fs.existsSync(manifestPath)) {
+    throw new Error(`CARD_NOT_FOUND: ${cardId}`);
+  }
+  const manifest = readJsonFile(manifestPath);
+  if (manifest.readonly === true) {
+    throw new Error(`READONLY_CARD_LOCK: cannot promote into readonly card "${cardId}"`);
+  }
+
+  // Gate 2: Non-empty deletion_table, valid proposed_core_md, and non-stale base_core_sha256
+  if (!Array.isArray(meta.deletion_table) || meta.deletion_table.length === 0) {
+    throw new Error('MISSING_DELETION_TABLE: staged proposal lacks non-empty deletion_table');
+  }
+  for (const row of meta.deletion_table) {
+    if (!String(row?.item || '').trim() || !String(row?.action || '').trim() || !String(row?.reason || '').trim()) {
+      throw new Error('INVALID_DELETION_TABLE_ROW: deletion_table contains empty item/action/reason');
+    }
+  }
+
+  const proposedCoreMd = String(meta.proposed_core_md || '');
+  if (!proposedCoreMd || sha256Text(proposedCoreMd) !== meta.proposed_core_sha256) {
+    throw new Error('CORRUPT_PROPOSAL_META: proposed_core_sha256 mismatch');
+  }
+  const proposedRuleCount = proposedCoreMd.split(/\r?\n/).filter((l) => /^\d+\.\s+/.test(l.trim())).length;
+  if (proposedRuleCount < 1 || proposedRuleCount > 30) {
+    throw new Error(`INVALID_CORE_RULES: rule count ${proposedRuleCount} violates 1..30 budget`);
+  }
+  const compliance = evaluateCompliance('profile/core.md', proposedCoreMd);
+  if (!compliance.compliant) {
+    throw new Error(`PROPOSED_CORE_NONCOMPLIANT: ${compliance.violations.join('; ')}`);
+  }
+
+  const corePath = assertWithinRoot(ctx.vaultRoot, path.join(cardDir, 'profile', 'core.md'));
+  const currentCoreMd = fs.existsSync(corePath) ? fs.readFileSync(corePath, 'utf8') : '';
+  const beforeCoreSha256 = sha256Text(currentCoreMd);
+  if (beforeCoreSha256 !== meta.base_core_sha256) {
+    throw new Error(
+      `STALE_BASE_CORE_SHA: base_core_sha256=${meta.base_core_sha256} does not match current core.md=${beforeCoreSha256}`
+    );
+  }
+
+  // Gate 3: Independent exam judge score >= 90 & redline_errors === 0 & judge !== tested_model
+  const scoreLogPath = assertWithinRoot(ctx.vaultRoot, path.join(cardDir, 'evals', 'score_log.md'));
+  const scoreLogMd = fs.existsSync(scoreLogPath) ? fs.readFileSync(scoreLogPath, 'utf8') : '';
+  const passingExams = parseScoreLogPassingRecords(scoreLogMd, cardId);
+  if (passingExams.length === 0) {
+    throw new Error(
+      `EXAM_GATE_FAILED: no independent passing exam (judge !== tested_model, score >= 90, redline_errors === 0) in ${cardId}/evals/score_log.md`
+    );
+  }
+  const latestExam = passingExams[passingExams.length - 1];
+
+  // Gate 4: Explicit user confirmation (user_confirmed_hao === true && non-empty quote)
+  if (args.user_confirmed_hao !== true) {
+    throw new Error('USER_CONFIRMATION_REQUIRED: user_confirmed_hao must be boolean true');
+  }
+  const confirmQuote = String(args.user_confirm_quote || '').trim();
+  if (!confirmQuote) {
+    throw new Error('USER_CONFIRMATION_REQUIRED: user_confirm_quote must be non-empty');
+  }
+  const quotePrivacyHits = scanPrivacyAndSecrets(confirmQuote);
+  if (quotePrivacyHits.length > 0) {
+    throw new Error(`PRIVACY_OR_SECRET_BLOCKED: user_confirm_quote contains [${quotePrivacyHits.join(', ')}]`);
+  }
+
+  // All 4 gates passed -> Cold backup -> Atomic write -> Archive proposal
+  const now = formatNowLocal();
+  const backupStamp = `${now.idStamp}_${crypto.randomBytes(2).toString('hex')}`;
+  const backupDir = assertWithinRoot(ctx.vaultRoot, path.join(ctx.vaultRoot, 'archive', 'backups'));
+  const backupPath = assertWithinRoot(ctx.vaultRoot, path.join(backupDir, `core_${cardId}_${backupStamp}.md`));
+  writeUtf8NoBom(backupPath, currentCoreMd);
+  const backupReadbackSha = sha256Text(fs.readFileSync(backupPath, 'utf8'));
+  if (backupReadbackSha !== beforeCoreSha256) {
+    throw new Error('BACKUP_SHA_MISMATCH: failed to verify cold backup of core.md');
+  }
+
+  // Atomic swap via temp file in same directory
+  const tmpCorePath = assertWithinRoot(
+    ctx.vaultRoot,
+    path.join(cardDir, 'profile', `.core.md.tmp.${backupStamp}`)
+  );
+  writeUtf8NoBom(tmpCorePath, proposedCoreMd);
+  fs.renameSync(tmpCorePath, corePath);
+  const afterCoreSha256 = sha256Text(fs.readFileSync(corePath, 'utf8'));
+  if (afterCoreSha256 !== meta.proposed_core_sha256) {
+    throw new Error('PROMOTE_SHA_MISMATCH: promoted core.md SHA-256 verification failed');
+  }
+
+  // Archive proposal & meta to archive/promoted/ and clear from staging/
+  const promotedDir = assertWithinRoot(ctx.vaultRoot, path.join(ctx.vaultRoot, 'archive', 'promoted'));
+  fs.mkdirSync(promotedDir, { recursive: true });
+  const archivedMdPath = assertWithinRoot(ctx.vaultRoot, path.join(promotedDir, `${baseStem}.md`));
+  const archivedMetaPath = assertWithinRoot(ctx.vaultRoot, path.join(promotedDir, `${baseStem}.meta.json`));
+
+  const archivedMeta = {
+    ...meta,
+    promoted_at: now.iso,
+    before_core_sha256: beforeCoreSha256,
+    after_core_sha256: afterCoreSha256,
+    backup_path: path.relative(ctx.vaultRoot, backupPath).replace(/\\/g, '/'),
+    backup_sha256: backupReadbackSha,
+    exam_record: latestExam,
+    user_confirmed_hao: true,
+    user_confirm_quote: confirmQuote,
+  };
+  writeUtf8NoBom(archivedMdPath, fs.readFileSync(proposalMdPath, 'utf8'));
+  writeUtf8NoBom(archivedMetaPath, JSON.stringify(archivedMeta, null, 2) + '\n');
+  fs.unlinkSync(proposalMdPath);
+  fs.unlinkSync(proposalMetaPath);
+
+  return {
+    ok: true,
+    card_id: cardId,
+    proposal_id: baseStem,
+    before_core_sha256: beforeCoreSha256,
+    after_core_sha256: afterCoreSha256,
+    backup_path: backupPath,
+    backup_sha256: backupReadbackSha,
+    archived_proposal_path: archivedMdPath,
+    archived_meta_path: archivedMetaPath,
+    exam_record: latestExam,
+    user_confirm_quote: confirmQuote,
+    staging_count: countStagingItems(ctx.vaultRoot),
+  };
+}
+
+export const TOOLS = [
+  {
+    name: 'pull_latest',
+    description:
+      'Compare or pull latest hub.index.json/HEAD short SHA from configured GitHub repo (offline_only safe fallback to local), or run 4-step conflict arbiter & one-click restore.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        offline_only: { type: 'boolean', description: 'Force local-fallback without remote call.' },
+        incoming_conflict: {
+          type: 'object',
+          description: 'Optional conflict payload to run 4-step arbiter with dual snapshots & verdict.',
+          properties: {
+            relative_path: { type: 'string' },
+            incoming_content: { type: 'string' },
+            source_label: { type: 'string' },
+          },
+          required: ['relative_path', 'incoming_content'],
+        },
+        restore_conflict_id: {
+          type: 'string',
+          description: 'Conflict ID under archive/conflicts/ to restore snapshot and verify SHA-256.',
+        },
+        restore_target: {
+          type: 'string',
+          enum: ['local', 'incoming', 'loser'],
+          description: 'Which snapshot to restore (default: local).',
+        },
+      },
+    },
+  },
+  {
+    name: 'read_active_card',
+    description:
+      'Read active card via two-level pointers (manifest, core, style examples, recent 5 non-obsolete timeline entries, staging count) with min_player_version fallback to readonly starter-disc.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        card_id: { type: 'string', description: 'Optional explicit card ID override.' },
+        box: { type: 'string', description: 'Optional box name (e.g. order/verify/research/output).' },
+        skip_remote: {
+          type: 'boolean',
+          description: 'Skip pre-read remote sync check in hybrid/github mode (default: false).',
+        },
+      },
+    },
+  },
+  {
+    name: 'list_cards',
+    description: 'List all vault cards, built-in readonly starter-disc, copyable templates, and active card.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'switch_card',
+    description: 'Verify compatibility of target card and update active_card in hub.index.json.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        card_id: { type: 'string', description: 'Target card ID to activate.' },
+      },
+      required: ['card_id'],
+    },
+  },
+  {
+    name: 'append_timeline',
+    description:
+      'Append a new immutable timeline entry (blocks starter-disc writes, path traversal, and PII/secrets).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        card_id: { type: 'string' },
+        author: { type: 'string' },
+        type: {
+          type: 'string',
+          enum: ['新判断', '口径变更', '雷区', '纠正', '架构决定', '卡住', '沉淀', '进化'],
+        },
+        short_title: { type: 'string' },
+        obsoletes: { type: 'string' },
+        quote: { type: 'string' },
+        change: { type: 'string' },
+      },
+      required: ['type', 'short_title', 'quote', 'change'],
+    },
+  },
+  {
+    name: 'migrate_from_starter',
+    description:
+      'Safely clone built-in readonly defaults/starter-disc into a new editable personal card without modifying starter-disc.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        new_card_id: { type: 'string' },
+        display_name: { type: 'string' },
+        owner: { type: 'string' },
+        target_vault_path: { type: 'string' },
+        activate: { type: 'boolean' },
+      },
+      required: ['new_card_id'],
+    },
+  },
+  {
+    name: 'run_exam_check',
+    description:
+      'Load evals/exam_100.md and score_log.md; optionally record an independent scorer result (supports cross-model judge, independent-session:<label>, or user-manual; strictly blocks self-scoring where scorer === tested_model).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        card_id: { type: 'string' },
+        record_score: {
+          type: 'object',
+          properties: {
+            tested_model: { type: 'string' },
+            scorer: { type: 'string' },
+            total_score: { type: 'number' },
+            redline_errors: { type: 'number' },
+            notes: { type: 'string' },
+          },
+          required: ['tested_model', 'scorer', 'total_score', 'redline_errors'],
+        },
+      },
+    },
+  },
+  {
+    name: 'update_handoff',
+    description:
+      'Update <card>/timeline/HANDOFF.md cross-agent handoff sheet (strictly <=60 lines, blocks readonly starter-disc, path traversal, and PII/secrets, verifies readback SHA-256).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        card_id: { type: 'string' },
+        content: { type: 'string', description: 'Full Markdown handoff content (<=60 lines).' },
+        host_model: { type: 'string' },
+        device: { type: 'string' },
+        goal: { type: 'string' },
+        done: { type: 'string' },
+        pitfalls: { type: 'string' },
+        next_step: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'create_card',
+    description:
+      'Atomically create a new editable 4-partition personal card (blocks starter-disc overwrite, enforces 1..30 core rules and 0 privacy/secret hits, optionally clones planner-4box, registers in hub.index.json with SHA-256 readback verification).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        card_id: { type: 'string', description: 'Card ID matching ^[a-z0-9][a-z0-9-_]{1,31}$.' },
+        display_name: { type: 'string' },
+        owner: { type: 'string' },
+        core_rules: {
+          description: 'Array of 1..30 rule strings OR markdown rules text (1..30 rules).',
+        },
+        style_examples_md: { type: 'string' },
+        terms_md: { type: 'string' },
+        boxes_template: { type: 'string', enum: ['none', 'planner-4box'] },
+        activate: {
+          type: 'boolean',
+          description:
+            '默认 false；警告：严禁跳过用户试聊并单独回「好」直接设为 true（Default: false; NEVER skip user blind-test chat and explicit standalone "好" confirmation to set activate=true directly）。',
+        },
+      },
+      required: ['card_id', 'display_name', 'core_rules'],
+    },
+  },
+  {
+    name: 'stage_distill',
+    description:
+      'Scan non-obsolete timeline entries of a non-readonly card, validate proposed_core_md (<=30 rules, 0 secrets) + required non-empty deletion_table, and stage proposal + .meta.json in vault/staging/.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        card_id: { type: 'string' },
+        proposed_core_md: { type: 'string' },
+        deletion_table: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              item: { type: 'string' },
+              action: { type: 'string' },
+              reason: { type: 'string' },
+            },
+            required: ['item', 'action', 'reason'],
+          },
+        },
+        summary: { type: 'string' },
+      },
+      required: ['proposed_core_md', 'deletion_table', 'summary'],
+    },
+  },
+  {
+    name: 'promote_staging',
+    description:
+      'Promote a staged proposal through 4 hard gates (readonly starter lock, staging confinement + deletion_table + non-stale base SHA, independent passing exam >=90/redline=0, explicit user_confirmed_hao=true & quote), creating cold backup & archiving proposal.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        proposal_file: { type: 'string', description: 'Staged proposal filename or ID under staging/.' },
+        card_id: { type: 'string' },
+        user_confirmed_hao: { type: 'boolean' },
+        user_confirm_quote: { type: 'string' },
+      },
+      required: ['proposal_file', 'user_confirmed_hao', 'user_confirm_quote'],
+    },
+  },
+];
+
+export async function dispatchToolCall(name, args) {
+  const ctx = getRuntimeContext();
+  switch (name) {
+    case 'pull_latest':
+      return await handlePullLatest(ctx, args);
+    case 'read_active_card':
+      return await handleReadActiveCard(ctx, args);
+    case 'list_cards':
+      return handleListCards(ctx);
+    case 'switch_card':
+      return handleSwitchCard(ctx, args);
+    case 'append_timeline':
+      return handleAppendTimeline(ctx, args);
+    case 'migrate_from_starter':
+      return handleMigrateFromStarter(ctx, args);
+    case 'run_exam_check':
+      return handleRunExamCheck(ctx, args);
+    case 'update_handoff':
+      return handleUpdateHandoff(ctx, args);
+    case 'create_card':
+      return handleCreateCard(ctx, args);
+    case 'stage_distill':
+      return handleStageDistill(ctx, args);
+    case 'promote_staging':
+      return handlePromoteStaging(ctx, args);
+    default:
+      throw new Error(`UNKNOWN_TOOL: ${name}`);
+  }
+}
+
+async function handleJsonRpcRequest(msg) {
+  if (!msg || typeof msg !== 'object') {
+    return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } };
+  }
+  const { id, method, params } = msg;
+  if (method === 'notifications/initialized' || method === 'notifications/cancelled') {
+    return null;
+  }
+  if (method === 'initialize') {
+    return {
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: params?.protocolVersion || SUPPORTED_PROTOCOL,
+        capabilities: { tools: {} },
+        serverInfo: { name: SERVER_NAME, version: PLAYER_VERSION },
+      },
+    };
+  }
+  if (method === 'ping') {
+    return { jsonrpc: '2.0', id, result: {} };
+  }
+  if (method === 'tools/list') {
+    return { jsonrpc: '2.0', id, result: { tools: TOOLS } };
+  }
+  if (method === 'tools/call') {
+    const toolName = params?.name;
+    const toolArgs = params?.arguments || {};
+    try {
+      const data = await dispatchToolCall(toolName, toolArgs);
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          content: [{ type: 'text', text: JSON.stringify(data) }],
+          isError: false,
+        },
+      };
+    } catch (err) {
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          content: [{ type: 'text', text: JSON.stringify({ ok: false, error: err.message }) }],
+          isError: true,
+        },
+      };
+    }
+  }
+  if (id === undefined) return null;
+  return {
+    jsonrpc: '2.0',
+    id,
+    error: { code: -32601, message: `Method not found: ${method}` },
+  };
+}
+
+function startStdioServer() {
+  let buffer = Buffer.alloc(0);
+  let framingMode = 'ndjson';
+
+  function sendResponse(resp) {
+    if (!resp) return;
+    const json = JSON.stringify(resp);
+    if (framingMode === 'content-length') {
+      const byteLen = Buffer.byteLength(json, 'utf8');
+      process.stdout.write(`Content-Length: ${byteLen}\r\n\r\n${json}`);
+    } else {
+      process.stdout.write(json + '\n');
+    }
+  }
+
+  let pendingChain = Promise.resolve();
+
+  function processPayload(text) {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    pendingChain = pendingChain.then(async () => {
+      let parsed;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        sendResponse({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+        return;
+      }
+      const resp = await handleJsonRpcRequest(parsed);
+      sendResponse(resp);
+    });
+  }
+
+  process.stdin.on('data', (chunk) => {
+    buffer = Buffer.concat([buffer, chunk]);
+    while (buffer.length > 0) {
+      const preview = buffer.slice(0, 64).toString('utf8');
+      if (/^Content-Length:/i.test(preview)) {
+        framingMode = 'content-length';
+        const headerEnd = buffer.indexOf('\r\n\r\n');
+        if (headerEnd === -1) break;
+        const headerStr = buffer.slice(0, headerEnd).toString('utf8');
+        const match = headerStr.match(/Content-Length:\s*(\d+)/i);
+        if (!match) {
+          buffer = buffer.slice(headerEnd + 4);
+          continue;
+        }
+        const bodyLen = Number.parseInt(match[1], 10);
+        const totalLen = headerEnd + 4 + bodyLen;
+        if (buffer.length < totalLen) break;
+        const body = buffer.slice(headerEnd + 4, totalLen).toString('utf8');
+        buffer = buffer.slice(totalLen);
+        processPayload(body);
+      } else {
+        const nlIdx = buffer.indexOf('\n');
+        if (nlIdx === -1) break;
+        const line = buffer.slice(0, nlIdx).toString('utf8');
+        buffer = buffer.slice(nlIdx + 1);
+        processPayload(line);
+      }
+    }
+  });
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename)) {
+  startStdioServer();
+}
