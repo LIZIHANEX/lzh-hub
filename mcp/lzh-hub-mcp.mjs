@@ -844,11 +844,14 @@ function createFetchRemoteProvider(repo, branch) {
     isMock: false,
     transport: 'fetch',
     authHeaderPresent,
-    async getHeadShortSha() {
+    async getHeadSha() {
       const res = await apiRequestJson(`/repos/${repo}/commits/${encodeURIComponent(branch)}`);
       const sha = String(res.data?.sha || '').trim();
       if (!sha) throw new Error('GitHub REST response missing commit sha');
-      return sha.slice(0, 8);
+      return sha;
+    },
+    async getHeadShortSha() {
+      return (await this.getHeadSha()).slice(0, 8);
     },
     async getFileMeta(relPath) {
       const encoded = encodeRepoPath(relPath);
@@ -1064,16 +1067,48 @@ export function refreshCardIndex(cardDir) {
 
 function readSyncState(vaultRoot) {
   const p = path.join(vaultRoot, '.lzh-hub-sync-state.json');
-  if (!fs.existsSync(p)) return { revision: 0, files: {} };
+  const empty = {
+    revision: 0,
+    last_synced_remote_head: '',
+    last_synced_repo: '',
+    last_synced_branch: '',
+    last_synced_card: '',
+    last_synced_schema_status: '',
+    files: {},
+  };
+  if (!fs.existsSync(p)) return empty;
   try {
     const data = readJsonFile(p);
     return {
+      ...data,
       revision: Number(data?.revision || 0),
+      last_synced_remote_head: typeof data?.last_synced_remote_head === 'string' ? data.last_synced_remote_head : '',
+      last_synced_repo: typeof data?.last_synced_repo === 'string' ? data.last_synced_repo : '',
+      last_synced_branch: typeof data?.last_synced_branch === 'string' ? data.last_synced_branch : '',
+      last_synced_card: typeof data?.last_synced_card === 'string' ? data.last_synced_card : '',
+      last_synced_schema_status: typeof data?.last_synced_schema_status === 'string' ? data.last_synced_schema_status : '',
       files: data?.files && typeof data.files === 'object' ? data.files : {},
     };
   } catch {
-    return { revision: 0, files: {} };
+    return empty;
   }
+}
+
+async function runWithConcurrency(items, concurrency, fn) {
+  const list = Array.isArray(items) ? items : [];
+  if (list.length === 0) return [];
+  const limit = Math.max(1, Math.min(Number(concurrency) || 1, list.length));
+  const results = new Array(list.length);
+  let cursor = 0;
+  async function worker() {
+    while (cursor < list.length) {
+      const idx = cursor;
+      cursor += 1;
+      results[idx] = await fn(list[idx], idx);
+    }
+  }
+  await Promise.all(Array.from({ length: limit }, () => worker()));
+  return results;
 }
 
 function writeSyncState(vaultRoot, state) {
@@ -1103,15 +1138,18 @@ function createRemoteProvider(ctx) {
       isMock: true,
       transport: 'mock-dir',
       authHeaderPresent: false,
-      async getHeadShortSha() {
+      async getHeadSha() {
         if (!fs.existsSync(mockRoot)) {
           throw new Error(`mock remote dir not found: ${mockRoot}`);
         }
         const shaFile = path.join(mockRoot, '.mock_head_sha');
         if (fs.existsSync(shaFile)) {
-          return fs.readFileSync(shaFile, 'utf8').trim().slice(0, 8);
+          return fs.readFileSync(shaFile, 'utf8').trim();
         }
-        return 'mock0001';
+        return 'mock000100000000000000000000000000000000';
+      },
+      async getHeadShortSha() {
+        return (await this.getHeadSha()).slice(0, 8);
       },
       async getFileMeta(relPath) {
         const safeRel = assertSafeRelativePath(relPath);
@@ -1190,25 +1228,33 @@ function createRemoteProvider(ctx) {
   return {
     isMock: false,
     transport: 'gh-with-fetch-fallback',
+    get effectiveTransport() {
+      return useFetchFallback ? 'fetch' : 'gh';
+    },
     get authHeaderPresent() {
       return useFetchFallback ? fetchProvider.authHeaderPresent : Boolean(getConfiguredGithubToken());
     },
-    async getHeadShortSha() {
-      if (useFetchFallback) return fetchProvider.getHeadShortSha();
+    async getHeadSha() {
+      if (useFetchFallback) return fetchProvider.getHeadSha();
       try {
         const { stdout } = await execFileAsync(
           'gh',
           ['api', `repos/${repo}/commits/${encodeURIComponent(branch)}`, '--jq', '.sha'],
           { encoding: 'utf8', timeout: 15000, maxBuffer: 4 * 1024 * 1024 }
         );
-        return stdout.trim().slice(0, 8);
+        const sha = stdout.trim();
+        if (!sha) throw new Error('gh api response missing commit sha');
+        return sha;
       } catch (err) {
         if (isGhUnavailableError(err)) {
           useFetchFallback = true;
-          return fetchProvider.getHeadShortSha();
+          return fetchProvider.getHeadSha();
         }
         throw err;
       }
+    },
+    async getHeadShortSha() {
+      return (await this.getHeadSha()).slice(0, 8);
     },
     async getFileMeta(relPath) {
       if (useFetchFallback) return fetchProvider.getFileMeta(relPath);
@@ -1414,46 +1460,39 @@ async function bootstrapFromRemote(ctx, remote, remoteIndexRes, remoteIndex, rem
   }
 
   // Bounded concurrency for fast cold bootstrap without saturating proxy/CLI pools
-  const concurrency = remote.isMock ? 1 : remote.transport === 'fetch' ? 6 : 4;
-  let cursor = 0;
-  async function worker() {
-    while (cursor < candidates.length) {
-      const idx = cursor;
-      cursor += 1;
-      const { relPath, localTarget } = candidates[idx];
-      const remoteFile = await remote.readFileText(relPath);
-      if (!remoteFile.exists || typeof remoteFile.content !== 'string') {
-        skippedBootstrap.push({ path: relPath, reason: 'REMOTE_FILE_MISSING' });
-        continue;
-      }
-      const privacyHits = scanPrivacyAndSecrets(remoteFile.content);
-      if (privacyHits.length > 0) {
+  const concurrency = remote.isMock ? 1 : (remote.effectiveTransport === 'fetch' || remote.transport === 'fetch') ? 6 : 4;
+  await runWithConcurrency(candidates, concurrency, async ({ relPath, localTarget }) => {
+    const remoteFile = await remote.readFileText(relPath);
+    if (!remoteFile.exists || typeof remoteFile.content !== 'string') {
+      skippedBootstrap.push({ path: relPath, reason: 'REMOTE_FILE_MISSING' });
+      return;
+    }
+    const privacyHits = scanPrivacyAndSecrets(remoteFile.content);
+    if (privacyHits.length > 0) {
+      skippedBootstrap.push({
+        path: relPath,
+        reason: `PRIVACY_OR_SECRET_BLOCKED: detected [${privacyHits.join(', ')}]`,
+      });
+      return;
+    }
+    if (relPath === `cards/${remoteActiveCard}/timeline/HANDOFF.md`) {
+      const handoffLines = remoteFile.content.replace(/\r?\n$/, '').split(/\r?\n/).length;
+      if (handoffLines > 60) {
         skippedBootstrap.push({
           path: relPath,
-          reason: `PRIVACY_OR_SECRET_BLOCKED: detected [${privacyHits.join(', ')}]`,
+          reason: `HANDOFF_LINES_EXCEEDED: ${handoffLines} lines exceeds max 60 lines`,
         });
-        continue;
+        return;
       }
-      if (relPath === `cards/${remoteActiveCard}/timeline/HANDOFF.md`) {
-        const handoffLines = remoteFile.content.replace(/\r?\n$/, '').split(/\r?\n/).length;
-        if (handoffLines > 60) {
-          skippedBootstrap.push({
-            path: relPath,
-            reason: `HANDOFF_LINES_EXCEEDED: ${handoffLines} lines exceeds max 60 lines`,
-          });
-          continue;
-        }
-      }
-      const expectedSha = sha256Text(remoteFile.content);
-      writeUtf8NoBom(localTarget, remoteFile.content);
-      const readbackSha = sha256Text(fs.readFileSync(localTarget, 'utf8'));
-      if (readbackSha !== expectedSha) {
-        throw new Error(`BOOTSTRAP_FILE_SHA_MISMATCH: ${relPath}`);
-      }
-      bootstrappedFilesCount += 1;
     }
-  }
-  await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, candidates.length)) }, () => worker()));
+    const expectedSha = sha256Text(remoteFile.content);
+    writeUtf8NoBom(localTarget, remoteFile.content);
+    const readbackSha = sha256Text(fs.readFileSync(localTarget, 'utf8'));
+    if (readbackSha !== expectedSha) {
+      throw new Error(`BOOTSTRAP_FILE_SHA_MISMATCH: ${relPath}`);
+    }
+    bootstrappedFilesCount += 1;
+  });
 
   return {
     bootstrapped_card: remoteActiveCard,
@@ -1475,6 +1514,7 @@ async function handlePullLatest(ctx, args = {}) {
 
   const now = formatNowLocal();
   const offlineOnly = Boolean(args.offline_only);
+  const forceSync = Boolean(args.force);
   const indexPath = path.join(ctx.vaultRoot, 'hub.index.json');
   let hasLocalIndex = fs.existsSync(indexPath);
   let localIndex = hasLocalIndex ? readJsonFile(indexPath) : null;
@@ -1509,7 +1549,61 @@ async function handlePullLatest(ctx, args = {}) {
 
   try {
     remote = createRemoteProvider(ctx);
-    const remoteHeadShortSha = await remote.getHeadShortSha();
+    const remoteHeadSha = await remote.getHeadSha();
+    const remoteHeadShortSha = remoteHeadSha.slice(0, 8);
+    const syncState = readSyncState(ctx.vaultRoot);
+
+    const cachedCard = syncState.last_synced_card;
+    let canShortCircuit = false;
+    if (
+      !forceSync &&
+      syncState.last_synced_remote_head === remoteHeadSha &&
+      syncState.last_synced_repo === repo &&
+      syncState.last_synced_branch === branch &&
+      cachedCard &&
+      cachedCard !== 'starter-disc' &&
+      hasLocalIndex &&
+      (!localIndex?.active_card || localIndex.active_card === cachedCard) &&
+      (!args.card_id || args.card_id === cachedCard)
+    ) {
+      try {
+        const safeCachedCard = assertSafeSegment(cachedCard, 'last_synced_card');
+        const cachedCardDir = assertWithinRoot(ctx.vaultRoot, path.join(ctx.vaultRoot, 'cards', safeCachedCard));
+        if (
+          fs.existsSync(path.join(cachedCardDir, 'card.json')) &&
+          fs.existsSync(path.join(cachedCardDir, 'INDEX.md'))
+        ) {
+          canShortCircuit = true;
+        }
+      } catch {
+        canShortCircuit = false;
+      }
+    }
+    if (canShortCircuit) {
+      const cachedSchemaStatus =
+        syncState.last_synced_schema_status ||
+        (String(localIndex?.version || '').startsWith('0.0.2') ? 'v0.0.2_compatible' : 'v0.0.1_compatible');
+      return {
+        ok: true,
+        short_circuited: true,
+        channel: `${modePrefix}@${remoteHeadShortSha}`,
+        offline_fallback: false,
+        remote_schema_status: cachedSchemaStatus,
+        github_repo: repo,
+        github_branch: branch,
+        remote_head_short_sha: remoteHeadShortSha,
+        local_index_short_sha: localIndexSha,
+        active_card: localIndex?.active_card || cachedCard,
+        remote_active_card: cachedCard,
+        pulled_timeline: [],
+        skipped_timeline: [],
+        conflicts_resolved: [],
+        pulled_handoff: false,
+        pulled_staging: [],
+        staging_count: stagingCount,
+      };
+    }
+
     const remoteIndexRes = await remote.readFileText('hub.index.json');
 
     if (!remoteIndexRes.exists) {
@@ -1561,6 +1655,48 @@ async function handlePullLatest(ctx, args = {}) {
       }
     }
 
+    let pulledIndex = false;
+    let skippedIndex = null;
+    let syncStateDirty = false;
+    const remoteIndexFullSha = sha256Text(remoteIndexRes.content);
+    const localIndexFullSha = hasLocalIndex ? sha256Text(fs.readFileSync(indexPath, 'utf8')) : '';
+    const lastPulledIndex = syncState.files['hub.index.json']?.last_pulled_sha256 || '';
+    const remoteIndexVersion = String(remoteIndex?.version || '');
+    const localIndexVersion = String(localIndex?.version || '');
+    const indexPrivacyHits = scanPrivacyAndSecrets(remoteIndexRes.content);
+    const indexIsValidObj = Boolean(remoteIndex && typeof remoteIndex === 'object' && !Array.isArray(remoteIndex));
+    if (indexPrivacyHits.length > 0) {
+      skippedIndex = `PRIVACY_OR_SECRET_BLOCKED: detected [${indexPrivacyHits.join(', ')}]`;
+    } else if (!indexIsValidObj) {
+      skippedIndex = 'INVALID_JSON: remote hub.index.json must be a JSON object';
+    } else if (
+      hasLocalIndex &&
+      localIndexFullSha !== remoteIndexFullSha &&
+      indexIsValidObj &&
+      (!lastPulledIndex || localIndexFullSha === lastPulledIndex) &&
+      ((remoteIndexVersion && remoteIndexVersion !== localIndexVersion) || Boolean(lastPulledIndex))
+    ) {
+      writeUtf8NoBom(indexPath, remoteIndexRes.content);
+      const readbackIdxSha = sha256Text(fs.readFileSync(indexPath, 'utf8'));
+      if (readbackIdxSha !== remoteIndexFullSha) {
+        throw new Error('INDEX_PULL_SHA_MISMATCH');
+      }
+      localIndex = readJsonFile(indexPath);
+      localIndexSha = readbackIdxSha.slice(0, 8);
+      pulledIndex = true;
+      syncState.files['hub.index.json'] = {
+        ...(syncState.files['hub.index.json'] || {}),
+        last_pulled_sha256: remoteIndexFullSha,
+      };
+      syncStateDirty = true;
+    } else if (hasLocalIndex && localIndexFullSha === remoteIndexFullSha && lastPulledIndex !== remoteIndexFullSha) {
+      syncState.files['hub.index.json'] = {
+        ...(syncState.files['hub.index.json'] || {}),
+        last_pulled_sha256: remoteIndexFullSha,
+      };
+      syncStateDirty = true;
+    }
+
     const bootstrapSkippedSet = new Set(
       (bootstrapInfo?.skipped_bootstrap || []).map((x) => x.path)
     );
@@ -1569,6 +1705,8 @@ async function handlePullLatest(ctx, args = {}) {
     const conflictsResolved = [];
     let pulledHandoff = false;
     let skippedHandoff = null;
+    const pulledModules = [];
+    const skippedModules = [];
     const pulledStaging = [];
     const skippedStaging = [];
 
@@ -1664,8 +1802,12 @@ async function handlePullLatest(ctx, args = {}) {
           }
         }
 
-        // 0.0.2 incremental sync for world/, dossier/, INDEX.md, identity.md, terms.md, recall_20.md
+        // 0.0.2 incremental sync for upgrade metadata + world/, dossier/, INDEX.md, identity.md, terms.md, recall_20.md
         const extraRelPaths = [
+          `cards/${remoteActiveCard}/card.json`,
+          `cards/${remoteActiveCard}/profile/style_examples.md`,
+          `cards/${remoteActiveCard}/models/routing_profile.json`,
+          `cards/${remoteActiveCard}/boxes/arch_cards.json`,
           `cards/${remoteActiveCard}/INDEX.md`,
           `cards/${remoteActiveCard}/profile/identity.md`,
           `cards/${remoteActiveCard}/profile/terms.md`,
@@ -1691,48 +1833,91 @@ async function handlePullLatest(ctx, args = {}) {
           }
         }
 
-        const pulledModules = [];
-        const syncState = readSyncState(ctx.vaultRoot);
-        for (const relPath of extraRelPaths) {
-          if (bootstrapSkippedSet.has(relPath)) continue;
+        const uniqueExtraRelPaths = [...new Set(extraRelPaths)];
+        const extraConcurrency = remote.isMock
+          ? 1
+          : (remote.effectiveTransport === 'fetch' || remote.transport === 'fetch')
+            ? 6
+            : 4;
+        const extraOutcomes = await runWithConcurrency(uniqueExtraRelPaths, extraConcurrency, async (relPath) => {
+          if (bootstrapSkippedSet.has(relPath)) return { status: 'ignored' };
           let safeRel;
           try {
             safeRel = assertSafeRelativePath(relPath);
           } catch {
-            continue;
+            return { status: 'ignored' };
           }
           const localPath = assertWithinRoot(ctx.vaultRoot, path.join(ctx.vaultRoot, ...safeRel.split('/')));
           assertNotStarterTarget(ctx.pluginRoot, localPath, remoteActiveCard);
           const remoteFile = await remote.readFileText(safeRel);
-          if (!remoteFile.exists || typeof remoteFile.content !== 'string') continue;
+          if (!remoteFile.exists || typeof remoteFile.content !== 'string') {
+            return { status: 'missing', relPath: safeRel };
+          }
           const pHits = scanPrivacyAndSecrets(remoteFile.content);
-          if (pHits.length > 0) continue;
+          if (pHits.length > 0) {
+            return {
+              status: 'skipped',
+              relPath: safeRel,
+              reason: `PRIVACY_OR_SECRET_BLOCKED: detected [${pHits.join(', ')}]`,
+            };
+          }
+          if (safeRel.endsWith('.json')) {
+            let parsedJson = null;
+            try {
+              parsedJson = JSON.parse(remoteFile.content);
+            } catch (jsonErr) {
+              return { status: 'skipped', relPath: safeRel, reason: `INVALID_JSON: ${jsonErr.message}` };
+            }
+            if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) {
+              return { status: 'skipped', relPath: safeRel, reason: 'INVALID_JSON: must be a JSON object' };
+            }
+          }
           const remoteSha = sha256Text(remoteFile.content);
           if (!fs.existsSync(localPath)) {
             writeUtf8NoBom(localPath, remoteFile.content);
-            if (sha256Text(fs.readFileSync(localPath, 'utf8')) !== remoteSha) {
+            const readbackSha = sha256Text(fs.readFileSync(localPath, 'utf8'));
+            if (readbackSha !== remoteSha) {
               throw new Error(`MODULE_PULL_SHA_MISMATCH: ${safeRel}`);
             }
-            pulledModules.push(safeRel);
-            syncState.files[safeRel] = {
-              ...(syncState.files[safeRel] || {}),
-              last_pulled_sha256: remoteSha,
-            };
-          } else {
-            const localSha = sha256Text(fs.readFileSync(localPath, 'utf8'));
-            const lastPulled = syncState.files[safeRel]?.last_pulled_sha256 || '';
-            if (localSha !== remoteSha && (!lastPulled || localSha === lastPulled)) {
-              writeUtf8NoBom(localPath, remoteFile.content);
-              pulledModules.push(safeRel);
-              syncState.files[safeRel] = {
-                ...(syncState.files[safeRel] || {}),
-                last_pulled_sha256: remoteSha,
-              };
-            }
+            return { status: 'pulled', relPath: safeRel, sha256: remoteSha };
           }
-        }
-        if (pulledModules.length > 0) {
-          writeSyncState(ctx.vaultRoot, syncState);
+          const localSha = sha256Text(fs.readFileSync(localPath, 'utf8'));
+          const lastPulled = syncState.files[safeRel]?.last_pulled_sha256 || '';
+          if (localSha !== remoteSha) {
+            if (!lastPulled || localSha === lastPulled) {
+              writeUtf8NoBom(localPath, remoteFile.content);
+              const readbackSha = sha256Text(fs.readFileSync(localPath, 'utf8'));
+              if (readbackSha !== remoteSha) {
+                throw new Error(`MODULE_PULL_SHA_MISMATCH: ${safeRel}`);
+              }
+              return { status: 'pulled', relPath: safeRel, sha256: remoteSha };
+            }
+            return { status: 'dirty_preserved', relPath: safeRel };
+          }
+          if (lastPulled !== remoteSha) {
+            return { status: 'baseline', relPath: safeRel, sha256: remoteSha };
+          }
+          return { status: 'unchanged', relPath: safeRel };
+        });
+
+        for (const outcome of extraOutcomes) {
+          if (!outcome) continue;
+          if (outcome.status === 'pulled') {
+            pulledModules.push(outcome.relPath);
+            syncState.files[outcome.relPath] = {
+              ...(syncState.files[outcome.relPath] || {}),
+              last_pulled_sha256: outcome.sha256,
+            };
+            syncStateDirty = true;
+          } else if (outcome.status === 'baseline') {
+            syncState.files[outcome.relPath] = {
+              ...(syncState.files[outcome.relPath] || {}),
+              last_pulled_sha256: outcome.sha256,
+            };
+            syncStateDirty = true;
+          } else if (outcome.status === 'skipped') {
+            skippedModules.push({ path: outcome.relPath, reason: outcome.reason });
+          }
         }
 
         const remoteCoreRel = `cards/${remoteActiveCard}/profile/core.md`;
@@ -1805,8 +1990,39 @@ async function handlePullLatest(ctx, args = {}) {
     const schemaVerStatus = String(remoteIndex.version || '').startsWith('0.0.2')
       ? 'v0.0.2_compatible'
       : 'v0.0.1_compatible';
+    const hasIncompleteOrSkipped =
+      Boolean(skippedIndex) ||
+      skippedTimeline.length > 0 ||
+      Boolean(skippedHandoff) ||
+      skippedStaging.length > 0 ||
+      skippedModules.length > 0 ||
+      (bootstrapInfo?.skipped_bootstrap?.length || 0) > 0;
+    if (!hasIncompleteOrSkipped && remoteActiveCard !== 'starter-disc') {
+      if (
+        syncState.last_synced_remote_head !== remoteHeadSha ||
+        syncState.last_synced_repo !== repo ||
+        syncState.last_synced_branch !== branch ||
+        syncState.last_synced_card !== remoteActiveCard ||
+        syncState.last_synced_schema_status !== schemaVerStatus
+      ) {
+        syncState.last_synced_remote_head = remoteHeadSha;
+        syncState.last_synced_repo = repo;
+        syncState.last_synced_branch = branch;
+        syncState.last_synced_card = remoteActiveCard;
+        syncState.last_synced_schema_status = schemaVerStatus;
+        syncStateDirty = true;
+      }
+    } else if (syncState.last_synced_remote_head) {
+      syncState.last_synced_remote_head = '';
+      syncStateDirty = true;
+    }
+    if (syncStateDirty) {
+      writeSyncState(ctx.vaultRoot, syncState);
+    }
+
     const pullResult = {
       ok: true,
+      short_circuited: false,
       channel: `${modePrefix}@${remoteHeadShortSha}`,
       offline_fallback: false,
       remote_schema_status: schemaVerStatus,
@@ -1823,6 +2039,10 @@ async function handlePullLatest(ctx, args = {}) {
       pulled_staging: pulledStaging,
       staging_count: stagingCountAfter,
     };
+    if (pulledIndex) pullResult.pulled_index = true;
+    if (skippedIndex) pullResult.skipped_index = skippedIndex;
+    if (pulledModules.length > 0) pullResult.pulled_modules = pulledModules;
+    if (skippedModules.length > 0) pullResult.skipped_modules = skippedModules;
     if (skippedHandoff) pullResult.skipped_handoff = skippedHandoff;
     if (skippedStaging.length > 0) pullResult.skipped_staging = skippedStaging;
     if (bootstrapInfo) {
@@ -1935,13 +2155,16 @@ async function handleReadActiveCard(ctx, args = {}) {
   let indexData = hasVaultIndex ? readJsonFile(indexPath) : null;
 
   const hasRemoteSource = Boolean(ctx.mount.github_repo) || Boolean(process.env.LZH_HUB_MOCK_REMOTE_DIR);
+  const isModuleRead = typeof args.module === 'string' && args.module.trim().length > 0;
+  const skipRemoteForModule = isModuleRead && !args.force_sync;
   const shouldSyncRemote =
     !args.skip_remote &&
+    !skipRemoteForModule &&
     Boolean(ctx.mount.sync_before_read) &&
     hasRemoteSource &&
     (ctx.mount.mode === 'hybrid' || ctx.mount.mode === 'github');
 
-  let channel = 'local';
+  let channel = skipRemoteForModule ? 'local-module' : 'local';
   let syncSummary = null;
   if (shouldSyncRemote) {
     const pullRes = await handlePullLatest(ctx, {});
@@ -1949,6 +2172,9 @@ async function handleReadActiveCard(ctx, args = {}) {
     syncSummary = {
       remote_schema_status: pullRes.remote_schema_status || null,
     };
+    if (pullRes.short_circuited) {
+      syncSummary.short_circuited = true;
+    }
     if (pullRes.bootstrapped_card) {
       syncSummary.bootstrapped_card = pullRes.bootstrapped_card;
     }
@@ -2017,7 +2243,7 @@ async function handleReadActiveCard(ctx, args = {}) {
   const cardManifest = readJsonFile(path.join(cardDir, 'card.json'));
   const shortSha = computeCardShortSha(cardDir);
 
-  if (args.module) {
+  if (isModuleRead) {
     const modRes = resolveCardModulePayload(cardDir, args.module, args.offset || 0, 6000);
     const out = {
       ok: true,
@@ -4171,6 +4397,7 @@ export const TOOLS = [
         module: { type: 'string', description: 'Optional warm/cold module path (e.g. world/lzh-hub, world/incidents, dossier/evolution).' },
         offset: { type: 'number', description: 'Optional character offset for paginated module reading.' },
         skip_remote: { type: 'boolean', description: 'Skip pre-read remote sync check in hybrid/github mode.' },
+        force_sync: { type: 'boolean', description: 'Force remote sync even when reading a specific module.' },
       },
     },
   },
@@ -4252,6 +4479,7 @@ export const TOOLS = [
       properties: {
         action: { type: 'string', enum: ['pull', 'push'] },
         card_id: { type: 'string' },
+        force: { type: 'boolean', description: 'Bypass same-HEAD short-circuit cache on pull.' },
         offline_only: { type: 'boolean' },
         incoming_conflict: {
           type: 'object',
