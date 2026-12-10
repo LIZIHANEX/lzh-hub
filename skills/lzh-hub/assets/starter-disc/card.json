@@ -1,10 +1,10 @@
 {
-  "schema_version": "lzh-card/0.0.1",
+  "schema_version": "lzh-card/0.0.2",
   "card_id": "starter-disc",
   "display_name": "出厂只读默认卡（10 条通用工程底线）",
   "owner": "default",
-  "version": "0.0.1",
-  "min_player_version": "0.0.1",
+  "version": "0.0.2",
+  "min_player_version": "0.0.2",
   "readonly": true,
   "has_boxes": false,
   "partitions": {

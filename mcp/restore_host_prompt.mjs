@@ -98,7 +98,7 @@ export function backupHostPrompt({ target, backupDir }) {
   }
 
   const meta = {
-    version: '0.0.1',
+    version: '0.0.2',
     backup_id: backupId,
     created_at: new Date().toISOString(),
     original_path: targetPath,

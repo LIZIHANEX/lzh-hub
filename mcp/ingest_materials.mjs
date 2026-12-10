@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * LZH-hub 0.0.1 Zero-Dependency Multi-Format Material Ingest, Anti-Injection & Redaction Engine.
+ * LZH-hub 0.0.2 Zero-Dependency Multi-Format Material Ingest, Tier-0~3 Redaction & Layout-Aware Chunking Engine.
  * Supports: .md, .txt, .json, .csv, .docx, .zip, and passthrough for .pdf / .png / .jpg / .jpeg / .webp.
  * Strictly blocks '..' traversal, null bytes, and Zip Slip. Zero external npm dependencies.
  */
@@ -335,6 +335,17 @@ function parseJsonToReadableText(rawText) {
   }
 }
 
+function isInsideHexHashOrUuid(fullStr, offset, matchStr) {
+  let start = offset;
+  while (start > 0 && /[0-9a-fA-F-]/.test(fullStr[start - 1])) start -= 1;
+  let end = offset + matchStr.length;
+  while (end < fullStr.length && /[0-9a-fA-F-]/.test(fullStr[end])) end += 1;
+  const token = fullStr.slice(start, end);
+  if (/^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/.test(token)) return true;
+  if (/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(token)) return true;
+  return false;
+}
+
 const REDACTION_RULES = [
   {
     type: 'private_key_block',
@@ -375,15 +386,59 @@ const REDACTION_RULES = [
       return `[REDACTED:PII(${keyName})]`;
     },
   },
+  // Tier-3: Hardware UUID/GUID, Serial Numbers, MAC, COS bucket & credential filenames
+  {
+    type: 'hw_uuid_or_guid',
+    re: /((?:ProductUUID|MachineGuid)\s*[:=：]\s*)(?:[`']?(?=[A-Za-z0-9-]*\d)[A-Za-z0-9-]{8,64}[`']?)|(?<![A-Za-z0-9_])[`']?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}[`']?(\s*[（(][^）)\n]{0,20}(?:ProductUUID|MachineGuid|UUID)[^）)\n]{0,20}[）)])/gi,
+    replace: (m, prefix, suffix) => {
+      if (prefix) return `${prefix}[REDACTED:HW_UUID]`;
+      return `[REDACTED:HW_UUID]${suffix || ''}`;
+    },
+  },
+  {
+    type: 'hw_serial_number',
+    re: /((?:BIOS\s*Serial|BIOSSerial|IdentifyingNumber|主板序列号|硬盘序列号|Disk\s*\d*\s*序列号|OS\s*序列号|OSSerial|机器识别号)(?:[（(][^）)\n]{0,40}[）)])?\s*[:=：]\s*|BIOS(?:\/机器识别号)?(?:[（(][^）)\n]{0,40}[）)])\s*[:=：]\s*)(?:[`']?[A-Za-z0-9._-]{6,64}[`']?)|((?:(?:BIOS|主板|硬盘|磁盘|OS|系统|产品|设备|Product|Motherboard|Disk|Drive)[^\n:：]{0,12})?序列号\s*[:=：\s]\s*)(?:[`']?(?=[A-Za-z0-9._-]*\d)[A-Za-z0-9._-]{6,64}[`']?)|(?<![A-Za-z0-9_])[`']?(?=[A-Za-z0-9-]*\d)[A-Za-z0-9-]{8,32}[`']?(\s*[（(][^）)\n]{0,24}(?:BIOS|机器识别号|主板|序列号|OSSerial|IdentifyingNumber)[^）)\n]{0,20}[）)])|(?<![A-Za-z0-9_])\d{5}-\d{5}-\d{5}-[A-Za-z0-9]{5}(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])(?:[0-9A-Fa-f]{4}_){3,7}[0-9A-Fa-f]{4}\.?(?![A-Za-z0-9_])/gi,
+    replace: (m, p1, p2, s3) => {
+      const prefix = p1 || p2;
+      if (prefix) return `${prefix}[REDACTED:HW_SERIAL]`;
+      if (s3) return `[REDACTED:HW_SERIAL]${s3}`;
+      return '[REDACTED:HW_SERIAL]';
+    },
+  },
+  {
+    type: 'network_mac_address',
+    re: /(?<![A-Za-z0-9_:-])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![A-Za-z0-9_:-])/g,
+    replace: '[REDACTED:MAC_ADDR]',
+  },
+  {
+    type: 'tencent_cos_bucket',
+    re: /(?<![A-Za-z0-9_])(?:[A-Za-z0-9_]+-)?1313\d{6}(?![A-Za-z0-9_])/g,
+    replace: '[REDACTED:COS_BUCKET]',
+  },
+  {
+    type: 'credential_filename',
+    re: /(?<![A-Za-z0-9_])(?:SecretKey\.csv|\.sediment-cos\.env|新建子用户信息\.csv|官方key\.txt|咸鱼key\.txt|阿里云百炼免费api\.csv|[A-Za-z0-9_.-]*secret[_-]?key\.(?:csv|env|txt)|\.[A-Za-z0-9_-]*cos\.env)(?![A-Za-z0-9_])/gi,
+    replace: '[REDACTED:CREDENTIAL_FILE]',
+  },
   {
     type: 'cn_id_card',
-    re: /(?<![0-9])[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[0-9Xx](?![0-9])/g,
-    replace: '[REDACTED:CN_ID_CARD]',
+    re: /(?<![A-Za-z0-9_])[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[0-9Xx](?![A-Za-z0-9_])/g,
+    replace: (...args) => {
+      const match = args[0];
+      const offset = args[args.length - 2];
+      const fullStr = args[args.length - 1];
+      return isInsideHexHashOrUuid(fullStr, offset, match) ? match : '[REDACTED:CN_ID_CARD]';
+    },
   },
   {
     type: 'cn_mobile',
-    re: /(?<![0-9])(?:\+?86[-\s]?)?1[3-9]\d{9}(?![0-9])/g,
-    replace: '[REDACTED:PHONE]',
+    re: /(?<![A-Za-z0-9_])(?:\+?86[-\s]?)?1[3-9]\d{9}(?![A-Za-z0-9_])/g,
+    replace: (...args) => {
+      const match = args[0];
+      const offset = args[args.length - 2];
+      const fullStr = args[args.length - 1];
+      return isInsideHexHashOrUuid(fullStr, offset, match) ? match : '[REDACTED:PHONE]';
+    },
   },
   {
     type: 'explicit_secret_assignment',
@@ -396,13 +451,36 @@ const REDACTION_RULES = [
   },
 ];
 
+function escapeRegexLiteral(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function normalizeRedactTerms(rawTerms) {
+  if (!rawTerms) return [];
+  const arr = Array.isArray(rawTerms)
+    ? rawTerms
+    : String(rawTerms).split(/[,，]/);
+  const unique = [...new Set(arr.map((t) => String(t ?? '').trim()).filter(Boolean))];
+  return unique.sort((a, b) => b.length - a.length);
+}
+
 /**
- * Redact privacy & secrets, then cross-check with lzh-hub-mcp.mjs scanPrivacyAndSecrets.
+ * Redact privacy & secrets, custom redactTerms, then cross-check with lzh-hub-mcp.mjs scanPrivacyAndSecrets.
  */
-export function sanitizeAndRedactText(text) {
+export function sanitizeAndRedactText(text, options = {}) {
   let out = stripBomAndNormalizeEol(text);
   const counts = {};
   let totalHits = 0;
+
+  const customTerms = normalizeRedactTerms(options.redactTerms);
+  for (const term of customTerms) {
+    const termRe = new RegExp(escapeRegexLiteral(term), 'g');
+    out = out.replace(termRe, () => {
+      counts.custom_term = (counts.custom_term || 0) + 1;
+      totalHits += 1;
+      return '[REDACTED:TERM]';
+    });
+  }
 
   for (const rule of REDACTION_RULES) {
     out = out.replace(rule.re, (...args) => {
@@ -488,7 +566,74 @@ export function detectAndNeutralizeInjections(text, sourceLabel = 'material') {
   };
 }
 
-function splitHighSnrChunks(text, maxChunkChars = DEFAULT_CHUNK_CHARS) {
+function inferRoutingHint(sectionPath, body) {
+  const sample = `${sectionPath}\n${body.slice(0, 600)}`;
+  const rules = [
+    {
+      partition: 'profile',
+      re: /宪章|红线|雷区|偏好|底色|身份|样张|术语|黑话|口吻|习惯|节律/,
+      reason: '含身份底色/偏好/红线/术语信息',
+    },
+    {
+      partition: 'boxes',
+      re: /四盒|工作盒|策划位|order|verify|research|output|站序/,
+      reason: '含四盒工作流与站序信息',
+    },
+    {
+      partition: 'models',
+      re: /模型|路由|Antigravity|Gemini|Claude|Codex|Yuheng|玉衡|DeepSeek|API|token|缓存命中/i,
+      reason: '含模型分工/路由/用量信息',
+    },
+    {
+      partition: 'evals',
+      re: /考卷|评测|跑分|gold-v|盲测|召回|验收|门禁/,
+      reason: '含评测考卷与门禁标准',
+    },
+    {
+      partition: 'world',
+      re: /硬件|盘符|逻辑卷|Junction|环境变量|软件生态|计划任务|CodeGenie|运维风险|lzh-hub|codexhm|每日沉淀|MemGate|只听我说|工程/,
+      reason: '含工程地图/本机环境/故障与规则信息',
+    },
+    {
+      partition: 'timeline',
+      re: /日记|交接|HANDOFF|断档|日期档案|10月|11月|12月|踩坑|卡住/,
+      reason: '含时序事件/交接/踩坑记录',
+    },
+    {
+      partition: 'dossier',
+      re: /演化|时间线|编号|CAPT-|体量|学业|毕业论文|业务|娱乐|第二大脑|只读边界/,
+      reason: '含档案台账/演化史/外库只读边界信息',
+    },
+  ];
+  for (const r of rules) {
+    if (r.re.test(sample)) {
+      return { partition: r.partition, reason: r.reason };
+    }
+  }
+  return { partition: 'dossier', reason: '通用背景与归档材料' };
+}
+
+function splitMarkdownTableBlock(tableLines, maxChunkChars) {
+  if (tableLines.length <= 2) return [tableLines.join('\n')];
+  const header = tableLines.slice(0, 2);
+  const headerPrefix = header.join('\n');
+  const rows = tableLines.slice(2);
+  const parts = [];
+  let buf = headerPrefix;
+  for (const row of rows) {
+    const candidate = `${buf}\n${row}`;
+    if (candidate.length > maxChunkChars && buf !== headerPrefix) {
+      parts.push(buf);
+      buf = `${headerPrefix}\n${row}`;
+    } else {
+      buf = candidate;
+    }
+  }
+  if (buf) parts.push(buf);
+  return parts;
+}
+
+function splitLayoutAwareChunks(text, maxChunkChars = DEFAULT_CHUNK_CHARS, sourceLabel = '') {
   const clean = stripBomAndNormalizeEol(text)
     .split('\n')
     .map((l) => l.trimEnd())
@@ -497,48 +642,162 @@ function splitHighSnrChunks(text, maxChunkChars = DEFAULT_CHUNK_CHARS) {
     .trim();
 
   if (!clean) return [];
-  const paragraphs = clean.split(/\n{2,}/).filter((p) => p.trim().length > 0);
-  const chunks = [];
-  let current = '';
 
-  for (const para of paragraphs) {
-    if (para.length > maxChunkChars) {
-      if (current) {
-        chunks.push(current.trim());
-        current = '';
-      }
-      // Split oversized paragraph by lines or fixed slices
-      const lines = para.split('\n');
-      let lineBuf = '';
-      for (const line of lines) {
-        if ((lineBuf + '\n' + line).length > maxChunkChars && lineBuf) {
-          chunks.push(lineBuf.trim());
-          lineBuf = line;
-        } else if (line.length > maxChunkChars) {
-          if (lineBuf) {
-            chunks.push(lineBuf.trim());
-            lineBuf = '';
-          }
-          for (let i = 0; i < line.length; i += maxChunkChars) {
-            chunks.push(line.slice(i, i + maxChunkChars).trim());
-          }
-        } else {
-          lineBuf = lineBuf ? `${lineBuf}\n${line}` : line;
-        }
-      }
-      if (lineBuf) chunks.push(lineBuf.trim());
+  const lines = clean.split('\n');
+  const sections = [];
+  const stack = ['', '', ''];
+  let curBlocks = [];
+  let curPath = sourceLabel || '(root)';
+  let inFence = false;
+
+  const isTableLine = (line) => {
+    const t = line.trim();
+    return t.startsWith('|') && t.includes('|', 1);
+  };
+
+  let i = 0;
+  let paraBuf = [];
+  const flushPara = () => {
+    if (paraBuf.length > 0) {
+      const txt = paraBuf.join('\n').trim();
+      if (txt) curBlocks.push({ kind: 'text', text: txt });
+      paraBuf = [];
+    }
+  };
+  const flushSection = () => {
+    flushPara();
+    if (curBlocks.length > 0) {
+      sections.push({ section_path: curPath, heading_stack: stack.filter(Boolean), blocks: curBlocks });
+      curBlocks = [];
+    }
+  };
+
+  while (i < lines.length) {
+    const line = lines[i];
+    if (/^```/.test(line.trim())) {
+      inFence = !inFence;
+      paraBuf.push(line);
+      i += 1;
       continue;
     }
-
-    if ((current ? `${current}\n\n${para}` : para).length > maxChunkChars) {
-      chunks.push(current.trim());
-      current = para;
-    } else {
-      current = current ? `${current}\n\n${para}` : para;
+    if (!inFence) {
+      const hMatch = line.match(/^(#{1,3})\s+(.+)$/);
+      if (hMatch) {
+        flushSection();
+        const level = hMatch[1].length;
+        const title = hMatch[2].trim();
+        stack[level - 1] = title;
+        for (let lv = level; lv < 3; lv += 1) stack[lv] = '';
+        curPath = stack.filter(Boolean).join(' > ') || sourceLabel || '(root)';
+        curBlocks.push({ kind: 'heading', text: line });
+        i += 1;
+        continue;
+      }
+      if (isTableLine(line)) {
+        flushPara();
+        const tLines = [];
+        while (i < lines.length && isTableLine(lines[i])) {
+          tLines.push(lines[i]);
+          i += 1;
+        }
+        curBlocks.push({ kind: 'table', lines: tLines, text: tLines.join('\n') });
+        continue;
+      }
+      if (line.trim() === '') {
+        flushPara();
+        i += 1;
+        continue;
+      }
     }
+    paraBuf.push(line);
+    i += 1;
   }
-  if (current) chunks.push(current.trim());
-  return chunks.filter(Boolean);
+  flushSection();
+
+  const outChunks = [];
+  for (let sIdx = 0; sIdx < sections.length; sIdx += 1) {
+    const sec = sections[sIdx];
+    const hasOnlyHeading = sec.blocks.length === 1 && sec.blocks[0].kind === 'heading';
+    const nextSec = sections[sIdx + 1];
+    if (hasOnlyHeading && nextSec && nextSec.heading_stack.length > sec.heading_stack.length) {
+      continue;
+    }
+    let acc = '';
+    const pushChunk = (body) => {
+      const trimmed = body.trim();
+      if (!trimmed) return;
+      outChunks.push({
+        body: trimmed,
+        section_path: sec.section_path,
+        heading_stack: sec.heading_stack,
+        routing_hint: inferRoutingHint(sec.section_path, trimmed),
+      });
+    };
+
+    for (const blk of sec.blocks) {
+      if (blk.kind === 'table') {
+        if (blk.text.length > maxChunkChars) {
+          const tableParts = splitMarkdownTableBlock(blk.lines, maxChunkChars);
+          if (acc && /^#{1,3}\s+/.test(acc.trim()) && !acc.includes('\n')) {
+            // Merge lonely section heading with first table part instead of emitting heading-only chunk
+            tableParts[0] = `${acc}\n\n${tableParts[0]}`;
+            acc = '';
+          } else if (acc) {
+            pushChunk(acc);
+            acc = '';
+          }
+          for (const tp of tableParts) pushChunk(tp);
+          continue;
+        }
+        if ((acc ? `${acc}\n\n${blk.text}` : blk.text).length > maxChunkChars) {
+          pushChunk(acc);
+          acc = blk.text;
+        } else {
+          acc = acc ? `${acc}\n\n${blk.text}` : blk.text;
+        }
+        continue;
+      }
+
+      if (blk.text.length > maxChunkChars) {
+        const subLines = blk.text.split('\n');
+        let lineBuf = '';
+        if (acc && /^#{1,3}\s+/.test(acc.trim()) && !acc.includes('\n')) {
+          lineBuf = acc;
+          acc = '';
+        } else if (acc) {
+          pushChunk(acc);
+          acc = '';
+        }
+        for (const sl of subLines) {
+          if ((lineBuf ? `${lineBuf}\n${sl}` : sl).length > maxChunkChars && lineBuf) {
+            pushChunk(lineBuf);
+            lineBuf = sl;
+          } else if (sl.length > maxChunkChars) {
+            if (lineBuf) {
+              pushChunk(lineBuf);
+              lineBuf = '';
+            }
+            for (let k = 0; k < sl.length; k += maxChunkChars) {
+              pushChunk(sl.slice(k, k + maxChunkChars));
+            }
+          } else {
+            lineBuf = lineBuf ? `${lineBuf}\n${sl}` : sl;
+          }
+        }
+        if (lineBuf) pushChunk(lineBuf);
+        continue;
+      }
+
+      if ((acc ? `${acc}\n\n${blk.text}` : blk.text).length > maxChunkChars) {
+        pushChunk(acc);
+        acc = blk.text;
+      } else {
+        acc = acc ? `${acc}\n\n${blk.text}` : blk.text;
+      }
+    }
+    if (acc) pushChunk(acc);
+  }
+  return outChunks;
 }
 
 function extractCandidatesFromText(text, sourceRel, buckets) {
@@ -599,10 +858,11 @@ function processSingleFile({
   inArchive = false,
   archiveDepth = 0,
   maxChunkChars,
+  redactTerms = [],
   state,
 }) {
   const ext = path.extname(relPath).toLowerCase();
-  const safeRelLabel = sanitizeAndRedactText(relPath).redacted_text;
+  const safeRelLabel = sanitizeAndRedactText(relPath, { redactTerms }).redacted_text;
   const stat = fs.statSync(fullPath);
 
   if (PDF_EXTS.has(ext) || IMAGE_EXTS.has(ext)) {
@@ -655,6 +915,7 @@ function processSingleFile({
           inArchive: true,
           archiveDepth: archiveDepth + 1,
           maxChunkChars,
+          redactTerms,
           state,
         });
       }
@@ -702,11 +963,11 @@ function processSingleFile({
 
   // Security Pipeline:
   // 1) Redact PII/secrets first (so injection excerpt logs cannot leak raw secrets!)
-  const redaction = sanitizeAndRedactText(rawText);
+  const redaction = sanitizeAndRedactText(rawText, { redactTerms });
   // 2) Detect & neutralize prompt injections + wrap as untrusted data block
   const injection = detectAndNeutralizeInjections(redaction.redacted_text, safeRelLabel);
-  // 3) High-SNR chunking & candidate extraction
-  const textChunks = splitHighSnrChunks(injection.neutralized_text, maxChunkChars);
+  // 3) Layout-aware chunking & candidate extraction
+  const textChunks = splitLayoutAwareChunks(injection.neutralized_text, maxChunkChars, safeRelLabel);
   extractCandidatesFromText(injection.neutralized_text, safeRelLabel, state.candidates);
 
   for (const [k, v] of Object.entries(redaction.by_type)) {
@@ -731,14 +992,18 @@ function processSingleFile({
     }
   }
 
-  textChunks.forEach((body, idx) => {
+  textChunks.forEach((chunkObj, idx) => {
+    const body = chunkObj.body;
     state.chunks.push({
       chunk_id: `${safeRelLabel}#${idx + 1}`,
       source: safeRelLabel,
       kind,
       trust_level: 'untrusted_data_only',
+      section_path: chunkObj.section_path,
+      heading_stack: chunkObj.heading_stack,
+      routing_hint: chunkObj.routing_hint,
       data_block: [
-        `<<<UNTRUSTED_MATERIAL_DATA_ONLY source="${safeRelLabel}" chunk="${idx + 1}/${textChunks.length}">>>`,
+        `<<<UNTRUSTED_MATERIAL_DATA_ONLY source="${safeRelLabel}" chunk="${idx + 1}/${textChunks.length}" section="${chunkObj.section_path}">>>`,
         body,
         `<<<END_UNTRUSTED_MATERIAL_DATA_ONLY>>>`,
       ].join('\n'),
@@ -758,19 +1023,21 @@ function processSingleFile({
   });
 }
 
-export function ingestMaterials({ input, output = null, maxChunkChars = DEFAULT_CHUNK_CHARS } = {}) {
+export function ingestMaterials({ input, output = null, maxChunkChars = DEFAULT_CHUNK_CHARS, redactTerms = [] } = {}) {
   const safeInput = assertSafeInputPath(input, 'input');
   if (!fs.existsSync(safeInput)) {
     throw new Error(`INPUT_NOT_FOUND: ${safeInput}`);
   }
   const safeOutput = output ? assertSafeInputPath(output, 'output') : null;
+  const normalizedTerms = normalizeRedactTerms(redactTerms);
 
   const state = {
-    schema_version: 'lzh-ingest/0.0.1',
-    version: '0.0.1',
+    schema_version: 'lzh-ingest/0.0.2',
+    version: '0.0.2',
     trust_policy: 'ALL_EXTRACTED_TEXT_AND_PASSTHROUGH_ARE_UNTRUSTED_DATA_ONLY',
     input_path: safeInput.replace(/\\/g, '/'),
     generated_at: new Date().toISOString(),
+    redact_terms_applied: normalizedTerms.length,
     files: [],
     skipped_files: [],
     host_multimodal_passthrough: [],
@@ -798,6 +1065,7 @@ export function ingestMaterials({ input, output = null, maxChunkChars = DEFAULT_
       fullPath: safeInput,
       relPath: path.basename(safeInput),
       maxChunkChars,
+      redactTerms: normalizedTerms,
       state,
     });
   } else if (stat.isDirectory()) {
@@ -807,6 +1075,7 @@ export function ingestMaterials({ input, output = null, maxChunkChars = DEFAULT_
         fullPath: item.fullPath,
         relPath: item.relPath,
         maxChunkChars,
+        redactTerms: normalizedTerms,
         state,
       });
     }
@@ -837,6 +1106,8 @@ function parseCliArgs(argv) {
       args.output = argv[++i];
     } else if (tok === '--max-chunk-chars') {
       args.maxChunkChars = Number.parseInt(argv[++i], 10);
+    } else if (tok === '--redact-terms') {
+      args.redactTerms = argv[++i];
     } else if (tok === '--help' || tok === '-h') {
       args.help = true;
     }
@@ -848,13 +1119,14 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename
   try {
     const cli = parseCliArgs(process.argv.slice(2));
     if (cli.help || !cli.input) {
-      console.error('Usage: node ingest_materials.mjs --input <file-or-dir> [--output <json-path>]');
+      console.error('Usage: node ingest_materials.mjs --input <file-or-dir> [--output <json-path>] [--redact-terms <a,b>]');
       process.exit(cli.help ? 0 : 1);
     }
     const result = ingestMaterials({
       input: cli.input,
       output: cli.output || null,
       maxChunkChars: Number.isFinite(cli.maxChunkChars) ? cli.maxChunkChars : DEFAULT_CHUNK_CHARS,
+      redactTerms: cli.redactTerms || '',
     });
     if (!cli.output) {
       process.stdout.write(JSON.stringify(result, null, 2) + '\n');

@@ -1,4 +1,4 @@
-# LZH-hub 0.0.1 Windows One-Click Uninstaller (PowerShell 5.1, pure ASCII, no BOM)
+# LZH-hub 0.0.2 Windows One-Click Uninstaller (PowerShell 5.1, pure ASCII, no BOM)
 $ErrorActionPreference = "Stop"
 
 function Find-NodeExe {

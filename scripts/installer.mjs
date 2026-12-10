@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * LZH-hub 0.0.1 Cross-Platform Zero-Friction Installer / Uninstaller / Status Probe.
+ * LZH-hub 0.0.2 Cross-Platform Zero-Friction Installer / Uninstaller / Status Probe.
  * Zero third-party dependencies | Node ESM (>=22) | Windows / HarmonyOS / macOS / Linux.
  * Never kills or restarts running host clients; never overwrites existing mount.json or user vault.
  */
@@ -14,7 +14,7 @@ import { restoreHostPrompt } from '../mcp/restore_host_prompt.mjs';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PLAYER_ROOT = path.resolve(__dirname, '..');
-const PLAYER_VERSION = '0.0.1';
+const PLAYER_VERSION = '0.0.2';
 
 const HARMONY_DEFAULT_NODE = '/data/storage/el1/bundle/libs/arm64/node/bin/node';
 const HARMONY_DEFAULT_HOME = '/storage/Users/currentUser';
@@ -163,7 +163,7 @@ function stripBom(s) {
 
 function deployPluginToAntigravity(targetDir) {
   fs.mkdirSync(targetDir, { recursive: true });
-  const rootFiles = ['plugin.json', 'mcp_config.json', 'README.md', 'install.ps1', 'uninstall.ps1', 'install.sh', 'uninstall.sh'];
+  const rootFiles = ['plugin.json', 'mcp_config.json', 'README.md', 'LICENSE', 'install.ps1', 'uninstall.ps1', 'install.sh', 'uninstall.sh'];
   for (const rf of rootFiles) {
     const sp = path.join(PLAYER_ROOT, rf);
     if (fs.existsSync(sp)) fs.copyFileSync(sp, path.join(targetDir, rf));

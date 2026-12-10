@@ -6,37 +6,25 @@
         "${PLUGIN_ROOT}/mcp/lzh-hub-mcp.mjs"
       ],
       "tools": {
-        "pull_latest": {
-          "eager": false
-        },
-        "read_active_card": {
+        "card_read": {
           "eager": true
         },
-        "list_cards": {
+        "card_search": {
           "eager": false
         },
-        "switch_card": {
+        "card_manage": {
           "eager": false
         },
-        "append_timeline": {
+        "card_log": {
           "eager": false
         },
-        "migrate_from_starter": {
+        "card_sync": {
           "eager": false
         },
-        "run_exam_check": {
+        "card_distill": {
           "eager": false
         },
-        "update_handoff": {
-          "eager": false
-        },
-        "create_card": {
-          "eager": false
-        },
-        "stage_distill": {
-          "eager": false
-        },
-        "promote_staging": {
+        "card_exam": {
           "eager": false
         }
       }

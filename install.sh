@@ -1,5 +1,5 @@
 #!/bin/sh
-# LZH-hub 0.0.1 POSIX /bin/sh Installer (HarmonyOS PC toybox sh / macOS / Linux)
+# LZH-hub 0.0.2 POSIX /bin/sh Installer (HarmonyOS PC toybox sh / macOS / Linux)
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)

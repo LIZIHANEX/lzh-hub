@@ -1,33 +1,27 @@
-# 双端同步与 4 步零卡死冲突仲裁协议
+# 双端双向同步、乐观锁与 4 步冲突仲裁协议
 
-> 目标：多设备、多宿主同步永不把用户卡在手工 `git merge` 冲突标记里，同时保证任何一字都不会悄无声息丢失。
+> 目标：支持本地与 GitHub 私有仓双向同步（`pull` / `push`），永不把用户卡在手工 `git merge` 标记里，同时通过乐观锁与 `confirmed` 保护确保零静默覆盖、零静默丢失。
 
-## 一、零后台「读前先拉」与三节摘要原则
+## 一、零后台「读前先拉」与双轨检索
 - 严禁起常驻后台同步脚本或定时轮询。
-- 开启 `sync_before_read: true` 时，仅在新对话挂盘或收到 **`重读卡`** 时执行一次远端比对（本地优先 `gh api`，无 `gh` 时自动走 Node 原生 `fetch()`＋环境变量令牌）；离线或网络超时自动降级读本地并标 `local-fallback@YYYY-MM-DD`，不阻塞干活。
-- **交接摘要预算纪律**：`HANDOFF.md` 保存完整 5 节；`read_active_card` 返回的 `handoff_summary` 精简提取最关键 3 节（目标 / 避坑 / 下一步），并按「下一步 > 避坑 > 目标」优先级分配字节配额，确保总载荷严守 `≤9,600 B` 且核心「下一步」指令绝不被截断。
+- 开启 `sync_before_read: true` 时，仅在新对话挂盘或收到 **`重读卡`** 时执行 `card_sync(action="pull")`（本地优先 `gh api`，无 `gh` 自动走 Node 原生 `fetch()`＋环境变量令牌）；离线自动降级 `local-fallback@YYYY-MM-DD`。
+- **增量同步范围（0.0.2）**：除 `timeline/*.md`、`HANDOFF.md`、`profile/core.md` 与 `staging/` 外，支持冷启动与增量拉取 `INDEX.md`、`profile/identity.md`、`profile/terms.md`、`evals/recall_20.md`、`world/` 与 `dossier/`。
+- **交接摘要预算纪律**：`HANDOFF.md` 保存完整 5 节（可选附 `confirmed_decisions[]`）；`card_read` 的 `handoff_summary` 按「下一步 > 避坑 > 目标」配额，严守总载荷 `≤9,600 B` 且「下一步」零省略号。
+- **双轨定位**：本地先调 `card_search`（中英 BM25）再 `card_read(module=...)` 按需读取；无 MCP 云端宿主先读卡根 `INDEX.md`（≤60 行）精准直达目标文件。
 
-## 二、4 步零卡死冲突仲裁流水线
+## 二、`card_sync(action="push")` 双向乐观锁四元组
+推回远端前强制执行三道闸门：
+1. **四级隐私零命中**：对所有待推文件执行 `scanPrivacyAndSecrets`（Tier-0~3 零命中，命中立即阻断）。
+2. **乐观锁四元组校验**：每次 `push` 携带并校验 **`expected_revision(blob_sha) + writer_id + source_hash + revision`**：
+   - 若远端目标文件当前 `blob_sha` 与 `expected_revision` 不一致，或 GitHub REST 返回 HTTP `409/422` 冲突：
+   - **严禁 last-write-wins 静默覆盖**！立即中止推送并自动将本地与远端冲突副本落盘至 `vault/archive/conflicts/<conflict_id>/`（含 `local_snapshot.bak`、`incoming_snapshot.bak`、`meta.json` 四元组与 `verdict.md`），返回 `OPTIMISTIC_LOCK_CONFLICT`。
+3. **撞 `confirmed` 决定保护**：凡 `timeline/` 或 `HANDOFF.md` 中标记 `standing: confirmed` 的拍板决定，仲裁与写入均不得静默回滚，须用户单独回「好」确认。
 
-### 第 1 步：源头避冲突（成长日记只增不改）
-- `timeline/` 严格执行「一条一文件、只增不改」，文件名自带精确时间戳与作者，两端各自新增日记文件天然无覆盖冲突。
-- 仅当两台设备同时修改了同一份核心文件（如 `profile/core.md`、`hub.index.json`、`boxes/*.md`）时，才触发下述第 2–4 步仲裁。
-
-### 第 2 步：双备原文快照（零丢失铁律）
-- 一旦检测到同一核心文件双端 SHA-256 分叉，**先在 `vault/archive/conflicts/<conflict_id>/` 完整保存双方原文快照**：
-  - `local_snapshot.bak`（本地原文）
-  - `incoming_snapshot.bak`（入站原文）
-  - `meta.json`（冲突相对路径、时间戳与双方精确 SHA-256）
-
-### 第 3 步：三级自动裁决
-1. **第一级：确定性合规硬指标（一票否决）**：
-   - 核验 JSON 合法性（如为 `.json`）、0 隐私/密钥命中、0 字母选项残留、0 非声明作废旧名、不超预算红线（`core.md` ≤30 条、盒卡 ≤200 行）。
-   - 若仅一方全部合规，合规方直接胜出留岗，违规方判负归档。
-2. **第二级：100 分混合活尺子**：
-   - 若双方均过硬指标，提交独立裁判（非修改方模型）按目标卡 `evals/exam_100.md` 评定；得分更高且红线 0 失误的一方胜出。
-3. **第三级：平局保稳暂存**：
-   - 若硬指标打平且当下无法跑独立裁判，**保留本地已验证稳态版在岗继续工作**，同时将入站版本写入 `vault/staging/conflict_<id>_<文件名>` 并在读盘回执提示待生效数 `+1`，绝不卡死当前对话。
-
-### 第 4 步：败者进墓园留《仲裁判词》＋ `restore_target` 一键恢复
-- 败者原文留存于 `vault/archive/conflicts/<conflict_id>/loser.bak`，同夹自动生成 `verdict.md`（《仲裁判词》），写明：冲突文件路径、双方 SHA-256、逐项合规比对结果、胜败理由与一键恢复指令。
-- **一键恢复与尺子反哺**：用户若判断仲裁有误，调用 `pull_latest(restore_conflict_id="<conflict_id>", restore_target="local|incoming|loser")`（`restore_target` 默认 `"local"`，可选 `"incoming"` 恢复入站快照或 `"loser"` 恢复败者快照）即可按 SHA-256 无损恢复原版；恢复后将本次误判原因追加为一条 `纠正` 日记，反哺校准 100 分活尺子细则。
+## 三、4 步零卡死拉取冲突仲裁流水线
+1. **源头避冲突（`timeline/` 只增不改）**：带时间戳与作者的独立文件天然无覆盖冲突；仅同一核心文件双端 SHA-256 分叉时触发仲裁。
+2. **双备原文快照**：先在 `vault/archive/conflicts/<conflict_id>/` 完整保存 `local_snapshot.bak`、`incoming_snapshot.bak` 与 `meta.json`。
+3. **三级自动裁决**：
+   - **第一级（确定性合规硬指标）**：JSON 合法、四级隐私 0 命中、0 字母选项残留、0 非声明旧名、不超预算（`core.md` ≤30 条、盒卡/模块 ≤200 行）；仅一方合规时合规方胜出。
+   - **第二级（100 分活尺子）**：交独立裁判按 `exam_100.md` 评定。
+   - **第三级（平局保稳暂存）**：留本地稳态版继续工作，入站版暂存 `staging/` 并在回执提示待生效 `+1`。
+4. **墓园留判词＋一键恢复**：败者留存 `loser.bak` 与 `verdict.md`；调用 `card_sync({ action: "pull", restore_conflict_id: "<id>", restore_target: "local|incoming|loser" })` 按 SHA-256 无损还原，并追加 `纠正` 日记反哺尺子。

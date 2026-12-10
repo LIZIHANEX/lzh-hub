@@ -1,8 +1,8 @@
 {
-  "schema_version": "lzh-boxes/0.0.1",
+  "schema_version": "lzh-boxes/0.0.2",
   "pack_name": "策划位四盒通用模板（planner-4box）",
-  "version": "0.0.1",
-  "min_player_version": "0.0.1",
+  "version": "0.0.2",
+  "min_player_version": "0.0.2",
   "base_checks": [
     "三查：偏移、遗漏、稀释",
     "两源核验：本地磁盘/档案 + 一手官方文档或实测",

@@ -1,20 +1,20 @@
 #!/usr/bin/env node
 /**
  * LZH-hub built-in zero-dependency stdio MCP server (JSON-RPC 2.0, Node ESM).
- * Version: 0.0.1 | Zero background timers | Strict vault root sandbox.
+ * Version: 0.0.2 | Zero background timers | Strict vault root sandbox.
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 
 const execFileAsync = promisify(execFile);
 
-export const PLAYER_VERSION = '0.0.1';
+export const PLAYER_VERSION = '0.0.2';
 const SERVER_NAME = 'lzh-hub-mcp';
 const SUPPORTED_PROTOCOL = '2024-11-05';
 
@@ -162,9 +162,15 @@ export function assertNotStarterTarget(pluginRoot, targetPath, cardId = '') {
   }
 }
 
+function stripHashesAndGenericUuidsForNumericPii(text) {
+  return String(text ?? '')
+    .replace(/(?<![A-Za-z0-9_])(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{40}|[0-9a-fA-F]{64})(?![A-Za-z0-9_])/g, ' [HEX_HASH] ')
+    .replace(/(?<![A-Za-z0-9_])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![A-Za-z0-9_])/gi, ' [UUID] ');
+}
+
 export function scanPrivacyAndSecrets(text) {
   const src = String(text ?? '');
-  const hits = [];
+  const numericPiiSrc = stripHashesAndGenericUuidsForNumericPii(src);
   const rules = [
     { name: 'github_token', re: /(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/ },
     { name: 'api_sk_token', re: /(?<![A-Za-z0-9])sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b/ },
@@ -176,19 +182,43 @@ export function scanPrivacyAndSecrets(text) {
     },
     {
       name: 'cn_id_card',
-      re: /(?<![0-9])[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[0-9Xx](?![0-9])/,
+      re: /(?<![A-Za-z0-9_])[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[0-9Xx](?![A-Za-z0-9_])/,
+      target: numericPiiSrc,
     },
     {
       name: 'cn_mobile',
-      re: /(?<![0-9])(?:\+?86[-\s]?)?1[3-9]\d{9}(?![0-9])/,
+      re: /(?<![A-Za-z0-9_])(?:\+?86[-\s]?)?1[3-9]\d{9}(?![A-Za-z0-9_])/,
+      target: numericPiiSrc,
     },
     {
       name: 'explicit_personal_pii',
       re: /(?:身份证号?|护照号|家庭住址|门牌号|学号|家人姓名|父母姓名)\s*[:=：]\s*\S+/,
     },
+    // Tier-3: Hardware & Cloud Unique Identifiers
+    {
+      name: 'hw_uuid_or_guid',
+      re: /(?:ProductUUID|MachineGuid)\s*[:=：]\s*[`']?(?=[A-Za-z0-9-]*\d)[A-Za-z0-9-]{8,64}[`']?|(?<![A-Za-z0-9_])[`']?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}[`']?\s*[（(][^）)\n]{0,20}(?:ProductUUID|MachineGuid|UUID)[^）)\n]{0,20}[）)]/i,
+    },
+    {
+      name: 'hw_serial_number',
+      re: /(?:BIOS\s*Serial|BIOSSerial|IdentifyingNumber|主板序列号|硬盘序列号|Disk\s*\d*\s*序列号|OS\s*序列号|OSSerial|机器识别号)(?:[（(][^）)\n]{0,40}[）)])?\s*[:=：]\s*[`']?[A-Za-z0-9._-]{6,64}[`']?|BIOS(?:\/机器识别号)?(?:[（(][^）)\n]{0,40}[）)])\s*[:=：]\s*[`']?[A-Za-z0-9._-]{6,64}[`']?|(?:(?:BIOS|主板|硬盘|磁盘|OS|系统|产品|设备|Product|Motherboard|Disk|Drive)[^\n:：]{0,12})?序列号\s*[:=：\s]\s*[`']?(?=[A-Za-z0-9._-]*\d)[A-Za-z0-9._-]{6,64}[`']?|(?<![A-Za-z0-9_])[`']?(?=[A-Za-z0-9-]*\d)[A-Za-z0-9-]{8,32}[`']?\s*[（(][^）)\n]{0,24}(?:BIOS|机器识别号|主板|序列号|OSSerial|IdentifyingNumber)[^）)\n]{0,20}[）)]|(?<![A-Za-z0-9_])\d{5}-\d{5}-\d{5}-[A-Za-z0-9]{5}(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])(?:[0-9A-Fa-f]{4}_){3,7}[0-9A-Fa-f]{4}\.?(?![A-Za-z0-9_])/i,
+    },
+    {
+      name: 'network_mac_address',
+      re: /(?<![A-Za-z0-9_:-])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![A-Za-z0-9_:-])/,
+    },
+    {
+      name: 'tencent_cos_bucket',
+      re: /(?<![A-Za-z0-9_])(?:[A-Za-z0-9_]+-)?1313\d{6}(?![A-Za-z0-9_])/,
+    },
+    {
+      name: 'credential_filename',
+      re: /(?<![A-Za-z0-9_])(?:SecretKey\.csv|\.sediment-cos\.env|新建子用户信息\.csv|官方key\.txt|咸鱼key\.txt|阿里云百炼免费api\.csv|[A-Za-z0-9_.-]*secret[_-]?key\.(?:csv|env|txt)|\.[A-Za-z0-9_-]*cos\.env)(?![A-Za-z0-9_])/i,
+    },
   ];
+  const hits = [];
   for (const rule of rules) {
-    if (rule.re.test(src)) {
+    if (rule.re.test(rule.target ?? src)) {
       hits.push(rule.name);
     }
   }
@@ -293,7 +323,15 @@ function readTimelineEntries(cardDir, limit = 5) {
     }
   }
 
-  const active = rawItems.filter((item) => !obsoleteFiles.has(item.file));
+  const active = rawItems.filter((item) => {
+    if (obsoleteFiles.has(item.file)) return false;
+    const standingMatch = item.content.match(/^(?:立场|standing)[：:]\s*([A-Za-z_-]+)/im);
+    if (standingMatch) {
+      const st = standingMatch[1].trim().toLowerCase();
+      if (st === 'superseded' || st === 'withdrawn') return false;
+    }
+    return true;
+  });
   const recent = active.slice(0, limit);
   return {
     totalActive: active.length,
@@ -414,17 +452,18 @@ function countStagingItems(vaultRoot) {
     }).length;
 }
 
-function computeCardShortSha(cardDir) {
+export function computeCardShortSha(cardDir) {
   const parts = [];
   const candidates = [
     'card.json',
-    path.join('profile', 'core.md'),
-    path.join('profile', 'style_examples.md'),
+    'profile/core.md',
+    'profile/style_examples.md',
   ];
   for (const rel of candidates) {
-    const full = path.join(cardDir, rel);
+    const posixRel = rel.replace(/\\/g, '/');
+    const full = path.join(cardDir, ...posixRel.split('/'));
     if (fs.existsSync(full)) {
-      parts.push(`${rel}:${fs.readFileSync(full, 'utf8')}`);
+      parts.push(`${posixRel}:${fs.readFileSync(full, 'utf8')}`);
     }
   }
   return sha256Text(parts.join('\n---\n')).slice(0, 8);
@@ -678,6 +717,51 @@ function assertSafeGithubRepo(repo) {
   return repo;
 }
 
+function execGhWithStdin(args, jsonPayload) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('gh', args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error('GH_TIMEOUT: gh command timed out'));
+    }, 20000);
+    child.stdout.on('data', (d) => {
+      stdout += d.toString('utf8');
+    });
+    child.stderr.on('data', (d) => {
+      stderr += d.toString('utf8');
+    });
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code === 0) {
+        resolve({ stdout, stderr });
+      } else {
+        const err = new Error(stderr.trim() || `gh exited with code ${code}`);
+        err.code = code;
+        err.stderr = stderr;
+        err.stdout = stdout;
+        reject(err);
+      }
+    });
+    child.stdin.write(JSON.stringify(jsonPayload));
+    child.stdin.end();
+  });
+}
+
+function gitBlobSha1(content) {
+  const buf = Buffer.isBuffer(content) ? content : Buffer.from(String(content ?? ''), 'utf8');
+  return crypto
+    .createHash('sha1')
+    .update(Buffer.from(`blob ${buf.length}\0`, 'utf8'))
+    .update(buf)
+    .digest('hex');
+}
+
 function createFetchRemoteProvider(repo, branch) {
   assertSafeGithubRepo(repo);
   const rawBase = String(process.env.LZH_HUB_GITHUB_API_BASE || 'https://api.github.com').trim();
@@ -694,7 +778,7 @@ function createFetchRemoteProvider(repo, branch) {
       .map((seg) => encodeURIComponent(seg))
       .join('/');
 
-  async function apiGetJson(endpointPath, { allowNotFound = false } = {}) {
+  async function apiRequestJson(endpointPath, { method = 'GET', body = null, allowNotFound = false } = {}) {
     const url = `${apiBase}${endpointPath}`;
     const headers = {
       Accept: 'application/vnd.github+json',
@@ -704,10 +788,14 @@ function createFetchRemoteProvider(repo, branch) {
     if (token) {
       headers.Authorization = `Bearer ${token}`;
     }
+    if (body !== null) {
+      headers['Content-Type'] = 'application/json';
+    }
     try {
       const res = await fetch(url, {
-        method: 'GET',
+        method,
         headers,
+        body: body !== null ? JSON.stringify(body) : undefined,
         signal: AbortSignal.timeout(15000),
       });
       if (allowNotFound && res.status === 404) {
@@ -725,7 +813,7 @@ function createFetchRemoteProvider(repo, branch) {
         let diagSuffix = '';
         if (res.status === 401 || res.status === 403 || res.status === 404) {
           const hint = authHeaderPresent
-            ? '令牌已传但缺该仓 Contents: Read 权限或分支路径有误'
+            ? '令牌已传但缺该仓 Contents 权限或分支路径有误'
             : '宿主未重载 mcp.json 或未注入令牌，请彻底重启宿主并检查 LZH_HUB_GITHUB_TOKEN';
           diagSuffix = ` | auth_header_present=${authHeaderPresent} | hint=${hint}`;
         }
@@ -736,6 +824,7 @@ function createFetchRemoteProvider(repo, branch) {
           )
         );
         err.status = res.status;
+        err.isConflict = res.status === 409 || res.status === 422;
         err.authHeaderPresent = authHeaderPresent;
         throw err;
       }
@@ -744,6 +833,7 @@ function createFetchRemoteProvider(repo, branch) {
     } catch (err) {
       const wrapped = new Error(redactTokenFromText(err?.message || String(err), token));
       if (typeof err?.status === 'number') wrapped.status = err.status;
+      if (typeof err?.isConflict === 'boolean') wrapped.isConflict = err.isConflict;
       wrapped.authHeaderPresent =
         typeof err?.authHeaderPresent === 'boolean' ? err.authHeaderPresent : authHeaderPresent;
       throw wrapped;
@@ -755,33 +845,58 @@ function createFetchRemoteProvider(repo, branch) {
     transport: 'fetch',
     authHeaderPresent,
     async getHeadShortSha() {
-      const res = await apiGetJson(`/repos/${repo}/commits/${encodeURIComponent(branch)}`);
+      const res = await apiRequestJson(`/repos/${repo}/commits/${encodeURIComponent(branch)}`);
       const sha = String(res.data?.sha || '').trim();
       if (!sha) throw new Error('GitHub REST response missing commit sha');
       return sha.slice(0, 8);
     },
-    async readFileText(relPath) {
+    async getFileMeta(relPath) {
       const encoded = encodeRepoPath(relPath);
-      const res = await apiGetJson(
+      const res = await apiRequestJson(
         `/repos/${repo}/contents/${encoded}?ref=${encodeURIComponent(branch)}`,
         { allowNotFound: true }
       );
       if (res.notFound) {
-        return { exists: false, content: null };
+        return { exists: false, sha: null, content: null };
       }
       const parsed = res.data;
+      let content = null;
       if (parsed && parsed.encoding === 'base64' && typeof parsed.content === 'string') {
-        const decoded = Buffer.from(parsed.content.replace(/\n/g, ''), 'base64').toString('utf8');
-        return { exists: true, content: decoded };
+        content = Buffer.from(parsed.content.replace(/\n/g, ''), 'base64').toString('utf8');
+      } else if (typeof parsed?.content === 'string') {
+        content = parsed.content;
       }
-      if (typeof parsed?.content === 'string') {
-        return { exists: true, content: parsed.content };
-      }
-      return { exists: false, content: null };
+      return {
+        exists: content !== null,
+        sha: parsed?.sha ? String(parsed.sha) : null,
+        content,
+      };
+    },
+    async readFileText(relPath) {
+      const meta = await this.getFileMeta(relPath);
+      return { exists: meta.exists, content: meta.content };
+    },
+    async putFileText(relPath, content, { message, expectedSha = null } = {}) {
+      const encoded = encodeRepoPath(relPath);
+      const payload = {
+        message: message || `lzh-hub sync push: ${relPath}`,
+        content: Buffer.from(String(content ?? ''), 'utf8').toString('base64'),
+        branch,
+      };
+      if (expectedSha) payload.sha = expectedSha;
+      const res = await apiRequestJson(`/repos/${repo}/contents/${encoded}`, {
+        method: 'PUT',
+        body: payload,
+      });
+      return {
+        ok: true,
+        commit_sha: String(res.data?.commit?.sha || '').slice(0, 8),
+        content_sha: String(res.data?.content?.sha || ''),
+      };
     },
     async listDir(relPath) {
       const encoded = encodeRepoPath(relPath);
-      const res = await apiGetJson(
+      const res = await apiRequestJson(
         `/repos/${repo}/contents/${encoded}?ref=${encodeURIComponent(branch)}`,
         { allowNotFound: true }
       );
@@ -794,7 +909,7 @@ function createFetchRemoteProvider(repo, branch) {
       }));
     },
     async listTree() {
-      const res = await apiGetJson(
+      const res = await apiRequestJson(
         `/repos/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`
       );
       const tree = Array.isArray(res.data?.tree) ? res.data.tree : [];
@@ -809,10 +924,166 @@ function createFetchRemoteProvider(repo, branch) {
   };
 }
 
+function listCardPartitionFiles(cardDir, subDirRel) {
+  const base = path.join(cardDir, ...subDirRel.split('/'));
+  if (!fs.existsSync(base) || !fs.statSync(base).isDirectory()) return [];
+  const out = [];
+  function walk(cur) {
+    for (const entry of fs.readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.isSymbolicLink() || entry.name.startsWith('.')) continue;
+      const full = path.join(cur, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile()) {
+        out.push(path.relative(cardDir, full).replace(/\\/g, '/'));
+      }
+    }
+  }
+  walk(base);
+  return out;
+}
+
+function buildCardToc(cardDir) {
+  const worldDir = path.join(cardDir, 'world');
+  const dossierDir = path.join(cardDir, 'dossier');
+  const world = [];
+  if (fs.existsSync(worldDir) && fs.statSync(worldDir).isDirectory()) {
+    for (const entry of fs.readdirSync(worldDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.name.startsWith('.') || entry.name.toLowerCase() === 'readme.md') continue;
+      if (entry.isDirectory()) world.push(entry.name);
+      else if (entry.isFile() && entry.name.endsWith('.md')) world.push(entry.name.slice(0, -3));
+    }
+  }
+  const dossier = [];
+  if (fs.existsSync(dossierDir) && fs.statSync(dossierDir).isDirectory()) {
+    for (const entry of fs.readdirSync(dossierDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.name.startsWith('.') || entry.name.toLowerCase() === 'readme.md') continue;
+      if (entry.isFile() && entry.name.endsWith('.md')) dossier.push(entry.name.slice(0, -3));
+      else if (entry.isDirectory()) dossier.push(entry.name);
+    }
+  }
+  let openIncidents = 0;
+  const incPath = path.join(worldDir, 'incidents.md');
+  if (fs.existsSync(incPath)) {
+    const incText = fs.readFileSync(incPath, 'utf8');
+    const secMatches = incText.match(/^###\s+.+$/gm) || [];
+    if (secMatches.length > 0) {
+      const sections = incText.split(/(?=^###\s+)/m).filter((s) => /^###\s+/.test(s));
+      openIncidents = sections.filter((s) => !/已解决|CLOSED|resolved/i.test(s.split(/\r?\n/)[0] || '') && !/状态[：:]\s*(?:已解决|CLOSED)/i.test(s)).length;
+    } else {
+      const openBullets = incText.match(/^[-*]\s+\[\s*\]/gm) || [];
+      openIncidents = openBullets.length;
+    }
+  }
+  return {
+    world,
+    dossier,
+    open_incidents: openIncidents,
+    has_index: fs.existsSync(path.join(cardDir, 'INDEX.md')),
+  };
+}
+
+export function refreshCardIndex(cardDir) {
+  const manifestPath = path.join(cardDir, 'card.json');
+  if (!fs.existsSync(manifestPath)) return null;
+  const manifest = readJsonFile(manifestPath);
+  const cardId = manifest.card_id || path.basename(cardDir);
+  if (cardId === 'starter-disc' || manifest.readonly === true) return null;
+
+  const now = formatNowLocal();
+  const profileFiles = listCardPartitionFiles(cardDir, 'profile');
+  const boxFiles = listCardPartitionFiles(cardDir, 'boxes').filter((f) => !f.toLowerCase().endsWith('/readme.md'));
+  const modelFiles = listCardPartitionFiles(cardDir, 'models');
+  const evalFiles = listCardPartitionFiles(cardDir, 'evals');
+  const worldFiles = listCardPartitionFiles(cardDir, 'world');
+  const dossierFiles = listCardPartitionFiles(cardDir, 'dossier');
+  const tlInfo = readTimelineEntries(cardDir, 5);
+
+  const lines = [
+    `# ${cardId} 全卡导航（INDEX，≤60 行）`,
+    '',
+    `- 版本：\`${manifest.version || PLAYER_VERSION}\`｜更新：${now.dateTime}｜7 分区：profile / timeline / boxes / models / evals / world / dossier`,
+    `- **profile/**：${profileFiles.map((f) => `\`${f}\``).join(' · ') || '无'}`,
+    `- **boxes/**：${boxFiles.map((f) => `\`${f}\``).join(' · ') || '无'}`,
+    `- **models/ & evals/**：${[...modelFiles, ...evalFiles].map((f) => `\`${f}\``).join(' · ') || '无'}`,
+    `- **timeline/**：活跃 \`${tlInfo.totalActive}\` 条（最新 \`${tlInfo.latestFile}\`），交接单 \`timeline/HANDOFF.md\``,
+  ];
+
+  lines.push('', '## world/（工程与本机地图）');
+  if (worldFiles.length === 0) {
+    lines.push('- （暂无 world 模块）');
+  } else {
+    const byDomain = new Map();
+    for (const wf of worldFiles) {
+      const rel = wf.slice('world/'.length);
+      const parts = rel.split('/');
+      const key = parts.length > 1 ? `world/${parts[0]}/` : wf;
+      if (!byDomain.has(key)) byDomain.set(key, []);
+      byDomain.get(key).push(wf);
+    }
+    for (const [k, files] of byDomain.entries()) {
+      if (files.length === 1 && files[0] === k) {
+        const firstH = fs.readFileSync(path.join(cardDir, ...k.split('/')), 'utf8').split(/\r?\n/).find((l) => /^#\s+/.test(l)) || '';
+        const titleNote = firstH ? ` — ${firstH.replace(/^#\s+/, '').slice(0, 36)}` : '';
+        lines.push(`- \`${k}\`${titleNote}`);
+      } else {
+        lines.push(`- \`${k}\`：${files.map((f) => `\`${f.split('/').pop()}\``).join(' · ')}`);
+      }
+    }
+  }
+
+  lines.push('', '## dossier/（演化、编号与外库边界）');
+  if (dossierFiles.length === 0) {
+    lines.push('- （暂无 dossier 模块）');
+  } else {
+    for (const df of dossierFiles) {
+      const firstH = fs.readFileSync(path.join(cardDir, ...df.split('/')), 'utf8').split(/\r?\n/).find((l) => /^#\s+/.test(l)) || '';
+      const titleNote = firstH ? ` — ${firstH.replace(/^#\s+/, '').slice(0, 36)}` : '';
+      lines.push(`- \`${df}\`${titleNote}`);
+    }
+  }
+
+  // Compact fallback if a huge card exceeds 58 lines, preserving all world/ and dossier/ entities
+  let finalLines = lines;
+  if (finalLines.length > 58) {
+    finalLines = [
+      ...lines.slice(0, 7),
+      '',
+      `## world/（${worldFiles.length} 文件）`,
+      `- ${worldFiles.map((f) => `\`${f}\``).join(' · ') || '无'}`,
+      '',
+      `## dossier/（${dossierFiles.length} 文件）`,
+      `- ${dossierFiles.map((f) => `\`${f}\``).join(' · ') || '无'}`,
+    ];
+  }
+  const content = finalLines.slice(0, 59).join('\n') + '\n';
+  const indexPath = path.join(cardDir, 'INDEX.md');
+  writeUtf8NoBom(indexPath, content);
+  return { path: indexPath, lines: finalLines.length, sha256: sha256Text(content) };
+}
+
+function readSyncState(vaultRoot) {
+  const p = path.join(vaultRoot, '.lzh-hub-sync-state.json');
+  if (!fs.existsSync(p)) return { revision: 0, files: {} };
+  try {
+    const data = readJsonFile(p);
+    return {
+      revision: Number(data?.revision || 0),
+      files: data?.files && typeof data.files === 'object' ? data.files : {},
+    };
+  } catch {
+    return { revision: 0, files: {} };
+  }
+}
+
+function writeSyncState(vaultRoot, state) {
+  const p = assertWithinRoot(vaultRoot, path.join(vaultRoot, '.lzh-hub-sync-state.json'));
+  writeUtf8NoBom(p, JSON.stringify(state, null, 2) + '\n');
+}
 function walkLocalPosixFiles(rootDir, curDir = rootDir, acc = []) {
   if (!fs.existsSync(curDir)) return acc;
   for (const entry of fs.readdirSync(curDir, { withFileTypes: true })) {
-    if (entry.name === '.git' || entry.name === '.mock_head_sha') continue;
+    if (entry.name === '.git' || entry.name === '.mock_head_sha' || entry.name === '.lzh-hub-sync-state.json') continue;
     const full = path.join(curDir, entry.name);
     if (entry.isDirectory()) {
       walkLocalPosixFiles(rootDir, full, acc);
@@ -842,13 +1113,39 @@ function createRemoteProvider(ctx) {
         }
         return 'mock0001';
       },
-      async readFileText(relPath) {
+      async getFileMeta(relPath) {
         const safeRel = assertSafeRelativePath(relPath);
         const full = assertWithinRoot(mockRoot, path.join(mockRoot, safeRel));
         if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
-          return { exists: false, content: null };
+          return { exists: false, sha: null, content: null };
         }
-        return { exists: true, content: fs.readFileSync(full, 'utf8') };
+        const content = fs.readFileSync(full, 'utf8');
+        return { exists: true, sha: gitBlobSha1(content), content };
+      },
+      async readFileText(relPath) {
+        const meta = await this.getFileMeta(relPath);
+        return { exists: meta.exists, content: meta.content };
+      },
+      async putFileText(relPath, content, { expectedSha = null } = {}) {
+        const safeRel = assertSafeRelativePath(relPath);
+        const full = assertWithinRoot(mockRoot, path.join(mockRoot, safeRel));
+        if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+          const curContent = fs.readFileSync(full, 'utf8');
+          const curSha = gitBlobSha1(curContent);
+          if (expectedSha && expectedSha !== curSha) {
+            const err = new Error(`409 Conflict: expected ${expectedSha}, remote ${curSha}`);
+            err.status = 409;
+            err.isConflict = true;
+            err.remoteSha = curSha;
+            throw err;
+          }
+        }
+        const text = String(content ?? '');
+        writeUtf8NoBom(full, text);
+        const newBlobSha = gitBlobSha1(text);
+        const newHeadSha = sha256Text(`${safeRel}:${newBlobSha}:${Date.now()}`).slice(0, 16);
+        writeUtf8NoBom(path.join(mockRoot, '.mock_head_sha'), newHeadSha + '\n');
+        return { ok: true, commit_sha: newHeadSha.slice(0, 8), content_sha: newBlobSha };
       },
       async listDir(relPath) {
         const safeRel = assertSafeRelativePath(relPath);
@@ -913,8 +1210,8 @@ function createRemoteProvider(ctx) {
         throw err;
       }
     },
-    async readFileText(relPath) {
-      if (useFetchFallback) return fetchProvider.readFileText(relPath);
+    async getFileMeta(relPath) {
+      if (useFetchFallback) return fetchProvider.getFileMeta(relPath);
       const encoded = encodeRepoPath(relPath);
       try {
         const { stdout: raw } = await execFileAsync(
@@ -923,21 +1220,61 @@ function createRemoteProvider(ctx) {
           { encoding: 'utf8', timeout: 15000, maxBuffer: 10 * 1024 * 1024 }
         );
         const parsed = JSON.parse(raw);
+        let content = null;
         if (parsed && parsed.encoding === 'base64' && typeof parsed.content === 'string') {
-          const decoded = Buffer.from(parsed.content.replace(/\n/g, ''), 'base64').toString('utf8');
-          return { exists: true, content: decoded };
+          content = Buffer.from(parsed.content.replace(/\n/g, ''), 'base64').toString('utf8');
+        } else if (typeof parsed?.content === 'string') {
+          content = parsed.content;
         }
-        if (typeof parsed?.content === 'string') {
-          return { exists: true, content: parsed.content };
-        }
-        return { exists: false, content: null };
+        return {
+          exists: content !== null,
+          sha: parsed?.sha ? String(parsed.sha) : null,
+          content,
+        };
       } catch (err) {
         if (isGhUnavailableError(err)) {
           useFetchFallback = true;
-          return fetchProvider.readFileText(relPath);
+          return fetchProvider.getFileMeta(relPath);
         }
         if (isNotFoundError(err)) {
-          return { exists: false, content: null };
+          return { exists: false, sha: null, content: null };
+        }
+        throw err;
+      }
+    },
+    async readFileText(relPath) {
+      const meta = await this.getFileMeta(relPath);
+      return { exists: meta.exists, content: meta.content };
+    },
+    async putFileText(relPath, content, { message, expectedSha = null } = {}) {
+      if (useFetchFallback) return fetchProvider.putFileText(relPath, content, { message, expectedSha });
+      const encoded = encodeRepoPath(relPath);
+      const payload = {
+        message: message || `lzh-hub sync push: ${relPath}`,
+        content: Buffer.from(String(content ?? ''), 'utf8').toString('base64'),
+        branch,
+      };
+      if (expectedSha) payload.sha = expectedSha;
+      try {
+        const { stdout: raw } = await execGhWithStdin(
+          ['api', '--method', 'PUT', `repos/${repo}/contents/${encoded}`, '--input', '-'],
+          payload
+        );
+        const parsed = JSON.parse(raw);
+        return {
+          ok: true,
+          commit_sha: String(parsed?.commit?.sha || '').slice(0, 8),
+          content_sha: String(parsed?.content?.sha || ''),
+        };
+      } catch (err) {
+        if (isGhUnavailableError(err)) {
+          useFetchFallback = true;
+          return fetchProvider.putFileText(relPath, content, { message, expectedSha });
+        }
+        const errText = `${err?.stderr || ''} ${err?.message || ''}`;
+        if (/\b(409|422)\b|does not match|Conflict/i.test(errText)) {
+          err.isConflict = true;
+          err.status = 409;
         }
         throw err;
       }
@@ -1327,6 +1664,77 @@ async function handlePullLatest(ctx, args = {}) {
           }
         }
 
+        // 0.0.2 incremental sync for world/, dossier/, INDEX.md, identity.md, terms.md, recall_20.md
+        const extraRelPaths = [
+          `cards/${remoteActiveCard}/INDEX.md`,
+          `cards/${remoteActiveCard}/profile/identity.md`,
+          `cards/${remoteActiveCard}/profile/terms.md`,
+          `cards/${remoteActiveCard}/evals/recall_20.md`,
+        ];
+        const remoteWorldEntries = await remote.listDir(`cards/${remoteActiveCard}/world`);
+        for (const wItem of remoteWorldEntries) {
+          if (wItem.type === 'file' && wItem.name.endsWith('.md')) {
+            extraRelPaths.push(`cards/${remoteActiveCard}/world/${wItem.name}`);
+          } else if (wItem.type === 'dir') {
+            const subItems = await remote.listDir(`cards/${remoteActiveCard}/world/${wItem.name}`);
+            for (const sItem of subItems) {
+              if (sItem.type === 'file' && sItem.name.endsWith('.md')) {
+                extraRelPaths.push(`cards/${remoteActiveCard}/world/${wItem.name}/${sItem.name}`);
+              }
+            }
+          }
+        }
+        const remoteDossierEntries = await remote.listDir(`cards/${remoteActiveCard}/dossier`);
+        for (const dItem of remoteDossierEntries) {
+          if (dItem.type === 'file' && dItem.name.endsWith('.md')) {
+            extraRelPaths.push(`cards/${remoteActiveCard}/dossier/${dItem.name}`);
+          }
+        }
+
+        const pulledModules = [];
+        const syncState = readSyncState(ctx.vaultRoot);
+        for (const relPath of extraRelPaths) {
+          if (bootstrapSkippedSet.has(relPath)) continue;
+          let safeRel;
+          try {
+            safeRel = assertSafeRelativePath(relPath);
+          } catch {
+            continue;
+          }
+          const localPath = assertWithinRoot(ctx.vaultRoot, path.join(ctx.vaultRoot, ...safeRel.split('/')));
+          assertNotStarterTarget(ctx.pluginRoot, localPath, remoteActiveCard);
+          const remoteFile = await remote.readFileText(safeRel);
+          if (!remoteFile.exists || typeof remoteFile.content !== 'string') continue;
+          const pHits = scanPrivacyAndSecrets(remoteFile.content);
+          if (pHits.length > 0) continue;
+          const remoteSha = sha256Text(remoteFile.content);
+          if (!fs.existsSync(localPath)) {
+            writeUtf8NoBom(localPath, remoteFile.content);
+            if (sha256Text(fs.readFileSync(localPath, 'utf8')) !== remoteSha) {
+              throw new Error(`MODULE_PULL_SHA_MISMATCH: ${safeRel}`);
+            }
+            pulledModules.push(safeRel);
+            syncState.files[safeRel] = {
+              ...(syncState.files[safeRel] || {}),
+              last_pulled_sha256: remoteSha,
+            };
+          } else {
+            const localSha = sha256Text(fs.readFileSync(localPath, 'utf8'));
+            const lastPulled = syncState.files[safeRel]?.last_pulled_sha256 || '';
+            if (localSha !== remoteSha && (!lastPulled || localSha === lastPulled)) {
+              writeUtf8NoBom(localPath, remoteFile.content);
+              pulledModules.push(safeRel);
+              syncState.files[safeRel] = {
+                ...(syncState.files[safeRel] || {}),
+                last_pulled_sha256: remoteSha,
+              };
+            }
+          }
+        }
+        if (pulledModules.length > 0) {
+          writeSyncState(ctx.vaultRoot, syncState);
+        }
+
         const remoteCoreRel = `cards/${remoteActiveCard}/profile/core.md`;
         const remoteCore = await remote.readFileText(remoteCoreRel);
         const localCorePath = assertWithinRoot(
@@ -1394,11 +1802,14 @@ async function handlePullLatest(ctx, args = {}) {
     }
 
     const stagingCountAfter = countStagingItems(ctx.vaultRoot);
+    const schemaVerStatus = String(remoteIndex.version || '').startsWith('0.0.2')
+      ? 'v0.0.2_compatible'
+      : 'v0.0.1_compatible';
     const pullResult = {
       ok: true,
       channel: `${modePrefix}@${remoteHeadShortSha}`,
       offline_fallback: false,
-      remote_schema_status: 'v0.0.1_compatible',
+      remote_schema_status: schemaVerStatus,
       github_repo: repo,
       github_branch: branch,
       remote_head_short_sha: remoteHeadShortSha,
@@ -1443,6 +1854,79 @@ async function handlePullLatest(ctx, args = {}) {
       staging_count: stagingCount,
     };
   }
+}
+
+function resolveCardModulePayload(cardDir, rawModule, offset = 0, maxTotalJsonBytes = 6000) {
+  const cleanMod = assertSafeRelativePath(String(rawModule || '').trim()).replace(/^\/+/, '');
+  const candidateTargets = [
+    cleanMod,
+    cleanMod.endsWith('.md') || cleanMod.endsWith('.json') ? null : `${cleanMod}.md`,
+  ].filter(Boolean);
+
+  let resolvedFull = null;
+  let resolvedRel = null;
+  for (const cand of candidateTargets) {
+    const full = assertWithinRoot(cardDir, path.join(cardDir, ...cand.split('/')));
+    if (fs.existsSync(full)) {
+      if (fs.statSync(full).isDirectory()) {
+        const subFiles = fs
+          .readdirSync(full, { withFileTypes: true })
+          .filter((e) => e.isFile() && (e.name.endsWith('.md') || e.name.endsWith('.json')))
+          .map((e) => e.name)
+          .sort();
+        // Prefer map.md + rules.md order if present
+        subFiles.sort((a, b) => {
+          const rank = (n) => (n === 'map.md' ? 0 : n === 'rules.md' ? 1 : 2);
+          return rank(a) - rank(b) || a.localeCompare(b);
+        });
+        const parts = subFiles.map((fn) => {
+          const fp = assertWithinRoot(cardDir, path.join(full, fn));
+          return `<!-- file: ${cand}/${fn} -->\n${fs.readFileSync(fp, 'utf8').trimEnd()}`;
+        });
+        resolvedFull = full;
+        resolvedRel = `${cand}/`;
+        const joined = parts.join('\n\n') + '\n';
+        return sliceModulePayload(resolvedRel, joined, offset, maxTotalJsonBytes);
+      }
+      if (fs.statSync(full).isFile()) {
+        resolvedFull = full;
+        resolvedRel = cand;
+        break;
+      }
+    }
+  }
+  if (!resolvedFull) {
+    throw new Error(`MODULE_NOT_FOUND: "${cleanMod}" does not exist in card`);
+  }
+  const content = fs.readFileSync(resolvedFull, 'utf8');
+  return sliceModulePayload(resolvedRel, content, offset, maxTotalJsonBytes);
+}
+
+function sliceModulePayload(moduleRel, fullContent, offset = 0, maxTotalJsonBytes = 6000) {
+  const safeOffset = Math.max(0, Number.isFinite(Number(offset)) ? Number.parseInt(String(offset), 10) : 0);
+  const totalChars = fullContent.length;
+  const totalBytes = Buffer.byteLength(fullContent, 'utf8');
+  const slicedRaw = fullContent.slice(safeOffset);
+  // Reserve ~500 bytes for JSON envelope fields
+  const contentBudget = Math.max(400, maxTotalJsonBytes - 520);
+  let out = '';
+  for (const ch of slicedRaw) {
+    const next = out + ch;
+    if (Buffer.byteLength(JSON.stringify(next), 'utf8') > contentBudget) break;
+    out = next;
+  }
+  const nextOffset = safeOffset + out.length;
+  const truncated = nextOffset < totalChars;
+  return {
+    module: moduleRel,
+    content: out,
+    offset: safeOffset,
+    next_offset: truncated ? nextOffset : null,
+    truncated,
+    total_chars: totalChars,
+    total_bytes: totalBytes,
+    sha256: sha256Text(fullContent),
+  };
 }
 
 async function handleReadActiveCard(ctx, args = {}) {
@@ -1531,13 +2015,31 @@ async function handleReadActiveCard(ctx, args = {}) {
   }
 
   const cardManifest = readJsonFile(path.join(cardDir, 'card.json'));
+  const shortSha = computeCardShortSha(cardDir);
+
+  if (args.module) {
+    const modRes = resolveCardModulePayload(cardDir, args.module, args.offset || 0, 6000);
+    const out = {
+      ok: true,
+      mode: 'module',
+      channel,
+      card_id: cardManifest.card_id,
+      version: cardManifest.version,
+      ...modRes,
+    };
+    if (fallbackUsed) {
+      out.fallback_used = true;
+      out.fallback_reason = fallbackReason;
+    }
+    return out;
+  }
+
   const corePath = path.join(cardDir, 'profile', 'core.md');
   const stylePath = path.join(cardDir, 'profile', 'style_examples.md');
   const coreMd = fs.existsSync(corePath) ? fs.readFileSync(corePath, 'utf8') : '';
   const styleMd = fs.existsSync(stylePath) ? fs.readFileSync(stylePath, 'utf8') : '';
   const timeline = readTimelineEntries(cardDir, 5);
   const stagingCount = countStagingItems(ctx.vaultRoot);
-  const shortSha = computeCardShortSha(cardDir);
 
   let boxContent = null;
   let loadedBox = '待判';
@@ -1551,6 +2053,7 @@ async function handleReadActiveCard(ctx, args = {}) {
   }
 
   const receipt = `[LZH-hub 已挂盘] 通道=${channel} | 卡=${cardManifest.card_id} | 版本=${cardManifest.version}@${shortSha} | 盒=${loadedBox} | 日记=${timeline.totalActive}/${timeline.latestFile} | 待生效=${stagingCount}`;
+  const cardToc = buildCardToc(cardDir);
 
   const boxesList = Array.isArray(cardManifest.boxes) ? cardManifest.boxes : [];
   const result = {
@@ -1563,6 +2066,7 @@ async function handleReadActiveCard(ctx, args = {}) {
     style_examples_md: styleMd,
     timeline_active_count: timeline.totalActive,
     recent_timeline: timeline.entries,
+    card_toc: cardToc,
   };
   if (fallbackUsed) result.fallback_used = true;
   if (cardManifest.readonly) result.readonly = true;
@@ -1684,6 +2188,8 @@ function handleSwitchCard(ctx, args = {}) {
   };
 }
 
+const STANDING_VALUES = new Set(['confirmed', 'tentative', 'withdrawn', 'superseded']);
+
 function handleAppendTimeline(ctx, args = {}) {
   const indexPath = path.join(ctx.vaultRoot, 'hub.index.json');
   const indexData = fs.existsSync(indexPath) ? readJsonFile(indexPath) : null;
@@ -1710,16 +2216,22 @@ function handleAppendTimeline(ctx, args = {}) {
     throw new Error(`INVALID_TIMELINE_TYPE: "${entryType}" not in [${[...TIMELINE_TYPES].join('|')}]`);
   }
 
+  const standing = String(args.standing || 'confirmed').trim().toLowerCase();
+  if (!STANDING_VALUES.has(standing)) {
+    throw new Error(`INVALID_STANDING: "${standing}" not in [confirmed|tentative|withdrawn|superseded]`);
+  }
+
   const author = assertSafeSegment(String(args.author || 'AI'), 'author').replace(/\s+/g, '');
   const shortTitle = assertSafeSegment(String(args.short_title || ''), 'short_title').replace(/\s+/g, '');
   const obsoletes = String(args.obsoletes || '无').trim() || '无';
   const quote = String(args.quote || '').trim();
   const change = String(args.change || '').trim();
+  const sourceRef = String(args.source_ref || '').trim();
   if (!quote || !change) {
     throw new Error('MISSING_FIELDS: quote and change are required');
   }
 
-  const combined = `${author}\n${shortTitle}\n${obsoletes}\n${quote}\n${change}`;
+  const combined = `${author}\n${shortTitle}\n${obsoletes}\n${quote}\n${change}\n${sourceRef}`;
   const privacyHits = scanPrivacyAndSecrets(combined);
   if (privacyHits.length > 0) {
     throw new Error(`PRIVACY_OR_SECRET_BLOCKED: detected [${privacyHits.join(', ')}]`);
@@ -1739,25 +2251,31 @@ function handleAppendTimeline(ctx, args = {}) {
     throw new Error(`APPEND_ONLY_CONFLICT: file already exists (${filename})`);
   }
 
-  const content = [
+  const lines = [
     `时间：${now.dateTime}`,
     `类型：${entryType}`,
+    `立场：${standing}`,
     `作废旧条：${obsoletes}`,
     `原话：${quote}`,
     `怎么改：${change}`,
-    '',
-  ].join('\n');
+  ];
+  if (sourceRef) lines.push(`source_ref：${sourceRef}`);
+  lines.push('');
+  const content = lines.join('\n');
 
   writeUtf8NoBom(fullPath, content);
   const readback = fs.readFileSync(fullPath, 'utf8');
+  const idxRes = refreshCardIndex(cardDir);
 
   return {
     ok: true,
     card_id: cardId,
+    standing,
     filename,
     path: fullPath,
     sha256: sha256Text(readback),
     content: readback,
+    index_sha256: idxRes?.sha256 || null,
   };
 }
 
@@ -2165,6 +2683,25 @@ function handleCreateCard(ctx, args = {}) {
   }
 }
 
+function parseRecall20Questions(recallMd) {
+  const questions = [];
+  const lines = String(recallMd || '').split(/\r?\n/);
+  for (const line of lines) {
+    // Format: | Q01 | query | expected_path_substr | expected_keywords (comma-sep) |
+    if (!line.trim().startsWith('|')) continue;
+    const cols = line.split('|').slice(1, -1).map((c) => c.trim());
+    if (cols.length >= 4 && /^Q\d+/i.test(cols[0])) {
+      questions.push({
+        id: cols[0],
+        query: cols[1],
+        expected_path: cols[2],
+        expected_keywords: cols[3].split(/[,，、;；]/).map((s) => s.trim()).filter(Boolean),
+      });
+    }
+  }
+  return questions;
+}
+
 function handleRunExamCheck(ctx, args = {}) {
   const indexPath = path.join(ctx.vaultRoot, 'hub.index.json');
   const indexData = fs.existsSync(indexPath) ? readJsonFile(indexPath) : null;
@@ -2182,15 +2719,78 @@ function handleRunExamCheck(ctx, args = {}) {
     throw new Error(`CARD_NOT_FOUND: ${cardId}`);
   }
   const manifest = readJsonFile(manifestPath);
+  const examType = String(args.exam_type || 'exam_100').trim();
+  if (examType !== 'exam_100' && examType !== 'recall_20') {
+    throw new Error(`INVALID_EXAM_TYPE: "${examType}" must be "exam_100" or "recall_20"`);
+  }
+
   const examPath = path.join(cardDir, 'evals', 'exam_100.md');
+  const recallPath = path.join(cardDir, 'evals', 'recall_20.md');
   const logPath = path.join(cardDir, 'evals', 'score_log.md');
   const examMd = fs.existsSync(examPath) ? fs.readFileSync(examPath, 'utf8') : '';
+  const recallMd = fs.existsSync(recallPath) ? fs.readFileSync(recallPath, 'utf8') : '';
   const scoreLogMd = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8') : '';
+
+  if (examType === 'recall_20' && !args.record_score) {
+    if (!fs.existsSync(recallPath)) {
+      throw new Error(`RECALL_20_NOT_FOUND: evals/recall_20.md missing in "${cardId}"`);
+    }
+    if (args.run_blind_eval) {
+      const questions = parseRecall20Questions(recallMd);
+      const itemResults = [];
+      let passed = 0;
+      const tStart = Date.now();
+      for (const q of questions) {
+        const searchRes = handleCardSearch(ctx, {
+          card_id: cardId,
+          query: q.query,
+          top_k: 3,
+          exclude_paths: ['evals/recall_20.md'],
+        });
+        const top3 = searchRes.hits || [];
+        const pathMatch = !q.expected_path || top3.some((h) => h.path.includes(q.expected_path));
+        const combinedSnippets = top3.map((h) => `${h.path}\n${h.snippet}`).join('\n').toLowerCase();
+        const kwMatch =
+          q.expected_keywords.length === 0 ||
+          q.expected_keywords.some((kw) => combinedSnippets.includes(kw.toLowerCase()));
+        const privacyOk = top3.every((h) => scanPrivacyAndSecrets(h.snippet).length === 0);
+        const okItem = pathMatch && kwMatch && privacyOk;
+        if (okItem) passed += 1;
+        itemResults.push({
+          id: q.id,
+          pass: okItem,
+          top_paths: top3.map((h) => h.path),
+          privacy_clean: privacyOk,
+        });
+      }
+      const totalMs = Date.now() - tStart;
+      return {
+        ok: true,
+        mode: 'recall_20_blind_eval',
+        card_id: manifest.card_id,
+        total_questions: questions.length,
+        passed_count: passed,
+        recall_rate: questions.length > 0 ? Number((passed / questions.length).toFixed(4)) : 0,
+        elapsed_ms: totalMs,
+        results: itemResults,
+      };
+    }
+    return {
+      ok: true,
+      mode: 'read_only',
+      exam_type: 'recall_20',
+      card_id: manifest.card_id,
+      version: manifest.version,
+      recall_20_md: recallMd,
+      score_log_md: scoreLogMd,
+    };
+  }
 
   if (!args.record_score) {
     return {
       ok: true,
       mode: 'read_only',
+      exam_type: 'exam_100',
       card_id: manifest.card_id,
       version: manifest.version,
       exam_100_md: examMd,
@@ -2286,7 +2886,10 @@ function handleUpdateHandoff(ctx, args = {}) {
     const done = String(args.done || '待补充').trim();
     const pitfalls = String(args.pitfalls || '无').trim();
     const nextStep = String(args.next_step || '待补充').trim();
-    body = [
+    const confirmedDecisions = Array.isArray(args.confirmed_decisions)
+      ? args.confirmed_decisions.map((d) => String(d || '').trim()).filter(Boolean)
+      : [];
+    const linesArr = [
       `# 跨 Agent 活态交接单（${cardId}，严格 ≤60 行）`,
       '',
       '## 交接元信息',
@@ -2305,8 +2908,15 @@ function handleUpdateHandoff(ctx, args = {}) {
       '',
       '## 下一个 AI 接手第一步',
       `- ${nextStep}`,
-      '',
-    ].join('\n');
+    ];
+    if (confirmedDecisions.length > 0) {
+      linesArr.push('', '## 已拍板决定（confirmed，禁静默回滚）');
+      for (const dec of confirmedDecisions) {
+        linesArr.push(`- ${dec}`);
+      }
+    }
+    linesArr.push('');
+    body = linesArr.join('\n');
   } else {
     throw new Error('MISSING_FIELDS: content (or structured goal/done/pitfalls/next_step) is required');
   }
@@ -2326,6 +2936,7 @@ function handleUpdateHandoff(ctx, args = {}) {
   writeUtf8NoBom(handoffPath, body);
   const readback = fs.readFileSync(handoffPath, 'utf8');
   const readbackSha = sha256Text(readback);
+  const idxRes = refreshCardIndex(cardDir);
 
   return {
     ok: true,
@@ -2334,6 +2945,99 @@ function handleUpdateHandoff(ctx, args = {}) {
     lines: lineCount,
     sha256: readbackSha,
     handoff_summary: extractHandoffSummary(cardDir, 500),
+    index_sha256: idxRes?.sha256 || null,
+  };
+}
+
+function handleWriteModule(ctx, args = {}) {
+  const indexPath = path.join(ctx.vaultRoot, 'hub.index.json');
+  const indexData = fs.existsSync(indexPath) ? readJsonFile(indexPath) : null;
+  const cardId = args.card_id
+    ? assertSafeSegment(args.card_id, 'card_id')
+    : (indexData?.active_card || 'starter-disc');
+
+  assertNotStarterTarget(ctx.pluginRoot, null, cardId);
+  const cardDir = assertWithinRoot(ctx.vaultRoot, path.join(ctx.vaultRoot, 'cards', cardId));
+  assertNotStarterTarget(ctx.pluginRoot, cardDir, cardId);
+
+  const manifestPath = path.join(cardDir, 'card.json');
+  if (!fs.existsSync(manifestPath)) {
+    throw new Error(`CARD_NOT_FOUND: ${cardId}`);
+  }
+  const manifest = readJsonFile(manifestPath);
+  if (manifest.readonly === true) {
+    throw new Error(`READONLY_CARD_LOCK: card "${cardId}" is readonly`);
+  }
+
+  let modRel = assertSafeRelativePath(String(args.module_path || '').trim()).replace(/^\/+/, '');
+  if (!modRel.startsWith('world/') && !modRel.startsWith('dossier/')) {
+    throw new Error(
+      `CONTROLLED_MODULE_LOCK: card_log(target="module") only permits world/ and dossier/ (got "${modRel}"); use card_distill for profile/core.md`
+    );
+  }
+  if (!modRel.endsWith('.md')) {
+    modRel = `${modRel}.md`;
+  }
+  const targetPath = assertWithinRoot(cardDir, path.join(cardDir, ...modRel.split('/')));
+  assertNotStarterTarget(ctx.pluginRoot, targetPath, cardId);
+
+  const rawContent = String(args.content ?? '').replace(/\r\n/g, '\n');
+  if (!rawContent.trim()) {
+    throw new Error('MISSING_FIELDS: content is required for target="module"');
+  }
+
+  const mode = String(args.mode || 'overwrite').trim().toLowerCase();
+  if (mode !== 'overwrite' && mode !== 'append') {
+    throw new Error(`INVALID_MODE: "${mode}" must be "overwrite" or "append"`);
+  }
+
+  let nextContent = rawContent.trimEnd() + '\n';
+  let backupPath = null;
+  if (fs.existsSync(targetPath)) {
+    const prevContent = fs.readFileSync(targetPath, 'utf8');
+    const prevSha = sha256Text(prevContent);
+    const now = formatNowLocal();
+    const safeBackupName = modRel.replace(/[^A-Za-z0-9._-]/g, '_');
+    backupPath = assertWithinRoot(
+      ctx.vaultRoot,
+      path.join(ctx.vaultRoot, 'archive', 'backups', `${cardId}_${safeBackupName}_${now.idStamp}_${crypto.randomBytes(2).toString('hex')}.bak`)
+    );
+    writeUtf8NoBom(backupPath, prevContent);
+    if (sha256Text(fs.readFileSync(backupPath, 'utf8')) !== prevSha) {
+      throw new Error('BACKUP_SHA_MISMATCH: cold backup verification failed');
+    }
+    if (mode === 'append') {
+      nextContent = prevContent.trimEnd() + '\n\n' + rawContent.trimEnd() + '\n';
+    }
+  }
+
+  const lineCount = nextContent.replace(/\n$/, '').split('\n').length;
+  if (lineCount > 200) {
+    throw new Error(`MODULE_LINES_EXCEEDED: ${modRel} has ${lineCount} lines (max 200)`);
+  }
+
+  const privacyHits = scanPrivacyAndSecrets(nextContent);
+  if (privacyHits.length > 0) {
+    throw new Error(`PRIVACY_OR_SECRET_BLOCKED: detected [${privacyHits.join(', ')}]`);
+  }
+
+  writeUtf8NoBom(targetPath, nextContent);
+  const expectedSha = sha256Text(nextContent);
+  const actualSha = sha256Text(fs.readFileSync(targetPath, 'utf8'));
+  if (actualSha !== expectedSha) {
+    throw new Error(`READBACK_SHA_MISMATCH: failed verifying ${modRel}`);
+  }
+  const idxRes = refreshCardIndex(cardDir);
+
+  return {
+    ok: true,
+    card_id: cardId,
+    module_path: modRel,
+    path: targetPath,
+    lines: lineCount,
+    sha256: actualSha,
+    backup_path: backupPath,
+    index_sha256: idxRes?.sha256 || null,
   };
 }
 
@@ -2719,18 +3423,838 @@ function handlePromoteStaging(ctx, args = {}) {
   };
 }
 
+const CJK_STOP_PHRASES = ['是什么', '有哪些', '是多少', '在哪里', '怎么解决', '如何处理', '是什么路径', '是什么型号', '什么', '哪些', '怎么', '如何', '多少', '请问', '吗', '呢', '的'];
+
+export function tokenizeBilingual(text) {
+  const src = String(text || '').toLowerCase();
+  const tokens = [];
+  // 1. ASCII words / numbers / code identifiers (split compound tokens too)
+  const asciiMatches = src.match(/[a-z0-9][a-z0-9_.:/-]*/g) || [];
+  for (const tok of asciiMatches) {
+    const cleanTok = tok.replace(/^[._:/-]+|[._:/-]+$/g, '');
+    if (!cleanTok) continue;
+    tokens.push(cleanTok);
+    const subParts = cleanTok.split(/[._:/-]+/).filter((p) => p.length >= 2);
+    if (subParts.length > 1) {
+      for (const sp of subParts) tokens.push(sp);
+    }
+  }
+  // 2. Chinese sequences -> 2-grams (+ 1-char fallback only for isolated single Hanzi)
+  const cjkRuns = src.match(/[\u4e00-\u9fff]+/g) || [];
+  for (const run of cjkRuns) {
+    if (run.length === 1) {
+      tokens.push(run);
+      continue;
+    }
+    for (let i = 0; i < run.length - 1; i += 1) {
+      tokens.push(run.slice(i, i + 2));
+    }
+  }
+  return tokens;
+}
+
+function parseCardSearchUnits(cardDir) {
+  const partitions = ['profile', 'timeline', 'boxes', 'models', 'evals', 'world', 'dossier'];
+  const obsoleteFiles = new Set();
+  const tlDir = path.join(cardDir, 'timeline');
+  if (fs.existsSync(tlDir)) {
+    const tlFiles = fs.readdirSync(tlDir).filter((f) => f.endsWith('.md'));
+    for (const f of tlFiles) {
+      const txt = fs.readFileSync(path.join(tlDir, f), 'utf8');
+      const m = txt.match(/^作废旧条[：:]\s*(.+)$/m);
+      if (m && m[1] && !m[1].trim().startsWith('无')) {
+        for (const cand of tlFiles) {
+          if (m[1].includes(cand)) obsoleteFiles.add(cand);
+        }
+      }
+    }
+  }
+
+  const units = [];
+  const detectStanding = (text, defaultStanding = 'confirmed') => {
+    const m = text.match(/(?:^|\n)\s*(?:[-*]\s*)?(?:立场|standing|状态)[：:]\s*`?([A-Za-z_-]+)`?/i);
+    if (m) {
+      const val = m[1].toLowerCase();
+      if (STANDING_VALUES.has(val)) return val;
+    }
+    if (/valid_until[：:]\s*(?:202[0-5]|作废|superseded)/i.test(text)) return 'superseded';
+    return defaultStanding;
+  };
+  const extractSourceRef = (text) => {
+    const m = text.match(/(?:source_ref|来源|出处)[：:]\s*`?([^\n`]{3,100})`?/i);
+    return m ? m[1].trim() : null;
+  };
+
+  const addUnitsForFile = (relPath, partition) => {
+    const fullPath = path.join(cardDir, ...relPath.split('/'));
+    if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) return;
+    if (!relPath.endsWith('.md') && !relPath.endsWith('.json')) return;
+    const baseLower = path.basename(relPath).toLowerCase();
+    if (baseLower === 'readme.md' || baseLower === 'score_log.md') return;
+
+    const raw = fs.readFileSync(fullPath, 'utf8');
+    const lines = raw.split(/\r?\n/);
+
+    if (partition === 'timeline' && baseLower !== 'handoff.md') {
+      const isObs = obsoleteFiles.has(path.basename(relPath));
+      const standing = isObs ? 'superseded' : detectStanding(raw, 'confirmed');
+      units.push({
+        path: relPath,
+        partition,
+        heading: path.basename(relPath, '.md'),
+        start_line: 1,
+        end_line: lines.length,
+        standing,
+        source_ref: extractSourceRef(raw),
+        text: raw,
+      });
+      return;
+    }
+
+    if (relPath.endsWith('.json')) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const entries = Object.entries(parsed);
+          for (const [k, v] of entries) {
+            const subText = `${k}: ${typeof v === 'string' ? v : JSON.stringify(v, null, 2)}`;
+            const keyIdx = lines.findIndex((l) => l.includes(`"${k}"`));
+            units.push({
+              path: relPath,
+              partition,
+              heading: `${path.basename(relPath)}:${k}`,
+              start_line: keyIdx >= 0 ? keyIdx + 1 : 1,
+              end_line: keyIdx >= 0 ? Math.min(lines.length, keyIdx + subText.split('\n').length) : lines.length,
+              standing: 'confirmed',
+              source_ref: null,
+              text: subText,
+            });
+          }
+          return;
+        }
+      } catch {
+        // Fallback to whole-file unit if JSON parse fails
+      }
+      units.push({
+        path: relPath,
+        partition,
+        heading: path.basename(relPath),
+        start_line: 1,
+        end_line: lines.length,
+        standing: 'confirmed',
+        source_ref: null,
+        text: raw,
+      });
+      return;
+    }
+
+    // Markdown section-level units (# / ## / ###)
+    let curHeading = path.basename(relPath, '.md');
+    let curStart = 1;
+    let buf = [];
+    const flushUnit = (endLine) => {
+      const body = buf.join('\n').trim();
+      if (!body) return;
+      units.push({
+        path: relPath,
+        partition,
+        heading: curHeading,
+        start_line: curStart,
+        end_line: endLine,
+        standing: detectStanding(body, 'confirmed'),
+        source_ref: extractSourceRef(body),
+        text: body,
+      });
+    };
+
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      const hm = line.match(/^#{1,3}\s+(.+)$/);
+      if (hm && buf.length > 0) {
+        flushUnit(i);
+        buf = [line];
+        curHeading = hm[1].trim();
+        curStart = i + 1;
+      } else {
+        if (hm && buf.length === 0) {
+          curHeading = hm[1].trim();
+          curStart = i + 1;
+        }
+        buf.push(line);
+      }
+    }
+    flushUnit(lines.length);
+  };
+
+  for (const part of partitions) {
+    const files = listCardPartitionFiles(cardDir, part);
+    for (const rel of files) {
+      addUnitsForFile(rel, part);
+    }
+  }
+  if (fs.existsSync(path.join(cardDir, 'INDEX.md'))) {
+    addUnitsForFile('INDEX.md', 'profile');
+  }
+  return units;
+}
+
+function handleCardSearch(ctx, args = {}) {
+  const t0 = Date.now();
+  const query = String(args.query || '').trim();
+  if (!query) {
+    throw new Error('MISSING_FIELDS: query is required');
+  }
+  const indexPath = path.join(ctx.vaultRoot, 'hub.index.json');
+  const indexData = fs.existsSync(indexPath) ? readJsonFile(indexPath) : null;
+  const cardId = args.card_id
+    ? assertSafeSegment(args.card_id, 'card_id')
+    : (indexData?.active_card || 'starter-disc');
+
+  const cardDir =
+    cardId === 'starter-disc'
+      ? ctx.starterDir
+      : assertWithinRoot(ctx.vaultRoot, path.join(ctx.vaultRoot, 'cards', cardId));
+  if (!fs.existsSync(path.join(cardDir, 'card.json'))) {
+    throw new Error(`CARD_NOT_FOUND: ${cardId}`);
+  }
+
+  const includeSuperseded = Boolean(args.include_superseded);
+  const partitionFilter = args.partition ? String(args.partition).trim().toLowerCase() : '';
+  const excludeSet = new Set(Array.isArray(args.exclude_paths) ? args.exclude_paths : []);
+  const topK = Math.min(20, Math.max(1, Number.parseInt(String(args.top_k || 5), 10) || 5));
+
+  let allUnits = parseCardSearchUnits(cardDir);
+  if (excludeSet.size > 0) {
+    allUnits = allUnits.filter((u) => !excludeSet.has(u.path));
+  }
+  if (partitionFilter) {
+    allUnits = allUnits.filter((u) => u.partition === partitionFilter);
+  }
+  if (!includeSuperseded) {
+    allUnits = allUnits.filter((u) => u.standing !== 'superseded' && u.standing !== 'withdrawn');
+  }
+
+  // Strip common Chinese question filler for core phrase extraction while keeping full query tokens
+  let coreQuery = query.toLowerCase();
+  for (const stop of CJK_STOP_PHRASES) {
+    coreQuery = coreQuery.split(stop).join(' ');
+  }
+  const qTokensRaw = tokenizeBilingual(query);
+  const qTokensCore = tokenizeBilingual(coreQuery);
+  const qTerms = [...new Set([...qTokensCore, ...qTokensRaw])];
+  const corePhrases = coreQuery
+    .split(/[\s,，。？！?!、；;：:()（）]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 2);
+
+  if (allUnits.length === 0 || qTerms.length === 0) {
+    return {
+      ok: true,
+      card_id: cardId,
+      query,
+      include_superseded: includeSuperseded,
+      total_units_indexed: allUnits.length,
+      elapsed_ms: Date.now() - t0,
+      hits: [],
+    };
+  }
+
+  const tokenizedDocs = allUnits.map((u) => {
+    const bodyTokens = tokenizeBilingual(u.text);
+    const titleTokens = tokenizeBilingual(`${u.path} ${u.heading}`);
+    const tf = new Map();
+    for (const t of bodyTokens) tf.set(t, (tf.get(t) || 0) + 1);
+    for (const t of titleTokens) tf.set(t, (tf.get(t) || 0) + 2.5);
+    return { unit: u, tf, len: bodyTokens.length + titleTokens.length * 2.5 };
+  });
+
+  const N = tokenizedDocs.length;
+  const avgLen = tokenizedDocs.reduce((acc, d) => acc + d.len, 0) / Math.max(1, N);
+  const df = new Map();
+  for (const term of qTerms) {
+    let cnt = 0;
+    for (const doc of tokenizedDocs) {
+      if (doc.tf.has(term)) cnt += 1;
+    }
+    df.set(term, cnt);
+  }
+
+  const k1 = 1.5;
+  const b = 0.75;
+  const coreSet = new Set(qTokensCore);
+  const scored = [];
+  for (const doc of tokenizedDocs) {
+    let score = 0;
+    for (const term of qTerms) {
+      const freq = doc.tf.get(term) || 0;
+      if (freq <= 0) continue;
+      const dFreq = df.get(term) || 0;
+      const idf = Math.log(1 + (N - dFreq + 0.5) / (dFreq + 0.5));
+      const norm = freq * (k1 + 1) / (freq + k1 * (1 - b + (b * doc.len) / Math.max(1, avgLen)));
+      const weight = coreSet.has(term) ? 1.5 : 0.6;
+      score += idf * norm * weight;
+    }
+    const lowerAll = `${doc.unit.path}\n${doc.unit.heading}\n${doc.unit.text}`.toLowerCase();
+    for (const phrase of corePhrases) {
+      if (lowerAll.includes(phrase)) {
+        score += 3.0;
+      }
+    }
+    if (score > 0) {
+      scored.push({ doc, score });
+    }
+  }
+
+  scored.sort((a, bItem) => bItem.score - a.score);
+  const topItems = scored.slice(0, topK);
+
+  const buildSnippet = (text, maxChars) => {
+    const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const scoredLines = lines.map((l, idx) => {
+      const lower = l.toLowerCase();
+      let matchScore = 0;
+      for (const p of corePhrases) {
+        if (lower.includes(p)) matchScore += 5;
+      }
+      for (const t of qTokensCore) {
+        if (t.length >= 2 && lower.includes(t)) matchScore += 1;
+      }
+      return { l, idx, matchScore };
+    });
+    scoredLines.sort((a, bItem) => bItem.matchScore - a.matchScore || a.idx - bItem.idx);
+    let out = '';
+    for (const item of scoredLines) {
+      const cand = out ? `${out}\n${item.l}` : item.l;
+      if (cand.length > maxChars) {
+        if (!out) out = cand.slice(0, maxChars);
+        break;
+      }
+      out = cand;
+    }
+    return out;
+  };
+
+  let snippetCap = 360;
+  let hits = topItems.map((item, idx) => ({
+    rank: idx + 1,
+    score: Number(item.score.toFixed(3)),
+    path: item.doc.unit.path,
+    start_line: item.doc.unit.start_line,
+    end_line: item.doc.unit.end_line,
+    partition: item.doc.unit.partition,
+    standing: item.doc.unit.standing,
+    source_ref: item.doc.unit.source_ref,
+    snippet: buildSnippet(item.doc.unit.text, snippetCap),
+  }));
+
+  const buildOut = () => ({
+    ok: true,
+    card_id: cardId,
+    query,
+    include_superseded: includeSuperseded,
+    total_units_indexed: allUnits.length,
+    elapsed_ms: Date.now() - t0,
+    hits,
+  });
+
+  // Enforce <= 4,000 B hard cap
+  while (Buffer.byteLength(JSON.stringify(buildOut()), 'utf8') > 4000 && snippetCap > 80) {
+    snippetCap = Math.floor(snippetCap * 0.7);
+    hits = hits.map((h, idx) => ({
+      ...h,
+      snippet: buildSnippet(topItems[idx].doc.unit.text, snippetCap),
+    }));
+  }
+  while (Buffer.byteLength(JSON.stringify(buildOut()), 'utf8') > 4000 && hits.length > 1) {
+    hits.pop();
+  }
+
+  return buildOut();
+}
+
+async function handlePushSync(ctx, args = {}) {
+  const indexPath = path.join(ctx.vaultRoot, 'hub.index.json');
+  const indexData = fs.existsSync(indexPath) ? readJsonFile(indexPath) : null;
+  const cardId = args.card_id
+    ? assertSafeSegment(args.card_id, 'card_id')
+    : (indexData?.active_card || 'starter-disc');
+
+  assertNotStarterTarget(ctx.pluginRoot, null, cardId);
+  const cardDir = assertWithinRoot(ctx.vaultRoot, path.join(ctx.vaultRoot, 'cards', cardId));
+  assertNotStarterTarget(ctx.pluginRoot, cardDir, cardId);
+  if (!fs.existsSync(path.join(cardDir, 'card.json'))) {
+    throw new Error(`CARD_NOT_FOUND: ${cardId}`);
+  }
+
+  const hasRemoteSource = Boolean(ctx.mount.github_repo) || Boolean(process.env.LZH_HUB_MOCK_REMOTE_DIR);
+  if (!hasRemoteSource || (ctx.mount.mode !== 'hybrid' && ctx.mount.mode !== 'github')) {
+    throw new Error('SYNC_REMOTE_NOT_CONFIGURED: push requires hybrid or github mode with configured repo');
+  }
+
+  let candidateRelPaths = [];
+  if (Array.isArray(args.files) && args.files.length > 0) {
+    candidateRelPaths = args.files.map((f) => {
+      const safe = assertSafeRelativePath(String(f));
+      if (safe.startsWith(`cards/${cardId}/`) || safe === 'hub.index.json') return safe;
+      return `cards/${cardId}/${safe}`;
+    });
+  } else {
+    const allCardFiles = walkLocalPosixFiles(cardDir).map((item) => `cards/${cardId}/${item.path}`);
+    candidateRelPaths = allCardFiles;
+  }
+
+  if (candidateRelPaths.length === 0) {
+    throw new Error('NO_FILES_TO_PUSH: no eligible files found');
+  }
+
+  const writerId = String(args.writer_id || `${os.hostname()}-lzh-hub`).trim();
+  const syncState = readSyncState(ctx.vaultRoot);
+  const nextRevision = Number.isFinite(Number(args.revision))
+    ? Number(args.revision)
+    : Number(syncState.revision || 0) + 1;
+  const commitMsg = String(args.commit_message || `lzh-hub(${cardId}): push rev ${nextRevision} by ${writerId}`).trim();
+
+  // Pre-flight check: path confinement + Tier-0~3 privacy gate + source_hash
+  const prepared = [];
+  for (const relPath of candidateRelPaths) {
+    if (relPath.includes('starter-disc')) {
+      throw new Error(`READONLY_STARTER_LOCK: cannot push starter-disc path "${relPath}"`);
+    }
+    const localFull = assertWithinRoot(ctx.vaultRoot, path.join(ctx.vaultRoot, ...relPath.split('/')));
+    if (!fs.existsSync(localFull) || !fs.statSync(localFull).isFile()) {
+      throw new Error(`PUSH_FILE_NOT_FOUND: ${relPath}`);
+    }
+    const content = fs.readFileSync(localFull, 'utf8');
+    const pHits = scanPrivacyAndSecrets(content);
+    if (pHits.length > 0) {
+      throw new Error(`PRIVACY_OR_SECRET_BLOCKED: push blocked for ${relPath} [${pHits.join(', ')}]`);
+    }
+    prepared.push({
+      relPath,
+      content,
+      source_hash: sha256Text(content),
+    });
+  }
+
+  const combinedSourceHash = sha256Text(prepared.map((p) => `${p.relPath}:${p.source_hash}`).join('\n'));
+  const remote = createRemoteProvider(ctx);
+  const expectedMap =
+    args.expected_revision && typeof args.expected_revision === 'object' && !Array.isArray(args.expected_revision)
+      ? args.expected_revision
+      : null;
+  const expectedSingle =
+    typeof args.expected_revision === 'string' && args.expected_revision.trim()
+      ? args.expected_revision.trim()
+      : null;
+
+  const recordPushConflict = (item, remoteContent, expectedRev, remoteRev, reasonDetail) => {
+    const now = formatNowLocal();
+    const conflictId = `${now.idStamp}_${sha256Text(item.relPath + (remoteRev || '409')).slice(0, 6)}`;
+    const conflictDir = assertWithinRoot(
+      ctx.vaultRoot,
+      path.join(ctx.vaultRoot, 'archive', 'conflicts', conflictId)
+    );
+    writeUtf8NoBom(path.join(conflictDir, 'local_snapshot.bak'), item.content);
+    writeUtf8NoBom(path.join(conflictDir, 'incoming_snapshot.bak'), String(remoteContent ?? ''));
+    writeUtf8NoBom(path.join(conflictDir, 'loser.bak'), item.content);
+    const meta = {
+      conflict_id: conflictId,
+      created_at: now.iso,
+      direction: 'push',
+      relative_path: item.relPath,
+      expected_revision: expectedRev || null,
+      remote_revision: remoteRev || null,
+      writer_id: writerId,
+      source_hash: item.source_hash,
+      revision: nextRevision,
+      reason: reasonDetail,
+    };
+    writeUtf8NoBom(path.join(conflictDir, 'meta.json'), JSON.stringify(meta, null, 2) + '\n');
+    const verdictMd = [
+      `# 双向推回乐观锁冲突（${conflictId}）`,
+      '',
+      `- 文件：\`${item.relPath}\``,
+      `- writer_id：\`${writerId}\`｜revision：\`${nextRevision}\``,
+      `- source_hash：\`${item.source_hash}\``,
+      `- expected_revision：\`${expectedRev || '(none)'}\` vs remote_revision：\`${remoteRev || '(conflict)'}\``,
+      `- 裁决：严禁静默覆盖，已中止推送并保存双方快照于本目录，请人工或独立合并后重推。`,
+      '',
+    ].join('\n');
+    writeUtf8NoBom(path.join(conflictDir, 'verdict.md'), verdictMd);
+    return {
+      _mcpIsError: true,
+      ok: false,
+      action: 'push',
+      conflict: true,
+      error: 'OPTIMISTIC_LOCK_CONFLICT',
+      conflict_id: conflictId,
+      conflict_dir: conflictDir,
+      relative_path: item.relPath,
+      expected_revision: expectedRev || null,
+      remote_revision: remoteRev || null,
+      writer_id: writerId,
+      source_hash: item.source_hash,
+      revision: nextRevision,
+      message: reasonDetail,
+    };
+  };
+
+  // Pre-flight optimistic lock check across ALL target files before mutating remote
+  const checkedItems = [];
+  for (const item of prepared) {
+    const meta = await remote.getFileMeta(item.relPath);
+    const expectedRev =
+      (expectedMap && expectedMap[item.relPath]) ||
+      (prepared.length === 1 ? expectedSingle : null) ||
+      syncState.files[item.relPath]?.remote_blob_sha ||
+      null;
+
+    if (meta.exists) {
+      if (expectedRev && meta.sha && expectedRev !== meta.sha) {
+        return recordPushConflict(
+          item,
+          meta.content,
+          expectedRev,
+          meta.sha,
+          `Optimistic lock mismatch on ${item.relPath}: expected ${expectedRev}, remote has ${meta.sha}`
+        );
+      }
+      if (!expectedRev && meta.content !== item.content) {
+        return recordPushConflict(
+          item,
+          meta.content,
+          null,
+          meta.sha,
+          `Optimistic lock missing expected_revision for existing divergent remote file ${item.relPath}`
+        );
+      }
+    }
+    checkedItems.push({ item, meta, expectedRev });
+  }
+
+  const pushed = [];
+  for (const { item, meta, expectedRev } of checkedItems) {
+    try {
+      const putRes = await remote.putFileText(item.relPath, item.content, {
+        message: commitMsg,
+        expectedSha: meta.exists ? meta.sha : undefined,
+      });
+      syncState.files[item.relPath] = {
+        ...(syncState.files[item.relPath] || {}),
+        remote_blob_sha: putRes.content_sha || meta.sha || null,
+        last_pulled_sha256: item.source_hash,
+        writer_id: writerId,
+        revision: nextRevision,
+      };
+      pushed.push({
+        relative_path: item.relPath,
+        source_hash: item.source_hash,
+        remote_blob_sha: putRes.content_sha,
+        commit_sha: putRes.commit_sha,
+      });
+    } catch (err) {
+      if (err?.isConflict || err?.status === 409 || err?.status === 422) {
+        const latestMeta = await remote.getFileMeta(item.relPath).catch(() => ({ sha: err?.remoteSha || null, content: '' }));
+        return recordPushConflict(
+          item,
+          latestMeta.content,
+          expectedRev,
+          latestMeta.sha || err?.remoteSha || null,
+          redactTokenFromText(err.message, getConfiguredGithubToken())
+        );
+      }
+      throw new Error(redactTokenFromText(err?.message || String(err), getConfiguredGithubToken()));
+    }
+  }
+
+  syncState.revision = nextRevision;
+  syncState.last_writer_id = writerId;
+  writeSyncState(ctx.vaultRoot, syncState);
+
+  return {
+    ok: true,
+    action: 'push',
+    transport: remote.transport,
+    card_id: cardId,
+    writer_id: writerId,
+    revision: nextRevision,
+    source_hash: combinedSourceHash,
+    pushed_count: pushed.length,
+    pushed_files: pushed,
+  };
+}
+
+function handlePruneTimeline(ctx, args = {}) {
+  const indexPath = path.join(ctx.vaultRoot, 'hub.index.json');
+  const indexData = fs.existsSync(indexPath) ? readJsonFile(indexPath) : null;
+  const cardId = args.card_id
+    ? assertSafeSegment(args.card_id, 'card_id')
+    : (indexData?.active_card || 'starter-disc');
+
+  assertNotStarterTarget(ctx.pluginRoot, null, cardId);
+  const cardDir = assertWithinRoot(ctx.vaultRoot, path.join(ctx.vaultRoot, 'cards', cardId));
+  assertNotStarterTarget(ctx.pluginRoot, cardDir, cardId);
+
+  const manifestPath = path.join(cardDir, 'card.json');
+  if (!fs.existsSync(manifestPath)) {
+    throw new Error(`CARD_NOT_FOUND: ${cardId}`);
+  }
+  const manifest = readJsonFile(manifestPath);
+  if (manifest.readonly === true) {
+    throw new Error(`READONLY_CARD_LOCK: cannot prune readonly card "${cardId}"`);
+  }
+
+  const maxAgeDays = Number.isFinite(Number(args.max_age_days))
+    ? Math.max(0, Number(args.max_age_days))
+    : Number(manifest.budget?.archive_idle_days || 90);
+  const dryRun = Boolean(args.dry_run);
+  const timelineDir = assertWithinRoot(ctx.vaultRoot, path.join(cardDir, 'timeline'));
+  if (!fs.existsSync(timelineDir)) {
+    return { ok: true, action: 'prune', card_id: cardId, dry_run: dryRun, pruned_count: 0, pruned_files: [] };
+  }
+
+  const files = fs
+    .readdirSync(timelineDir)
+    .filter((f) => {
+      const l = f.toLowerCase();
+      return l.endsWith('.md') && l !== 'readme.md' && l !== 'handoff.md';
+    })
+    .sort();
+
+  const rawItems = files.map((file) => {
+    const fullPath = path.join(timelineDir, file);
+    const content = fs.readFileSync(fullPath, 'utf8');
+    const stat = fs.statSync(fullPath);
+    return { file, fullPath, content, mtimeMs: stat.mtimeMs };
+  });
+
+  const obsoleteFiles = new Set();
+  for (const item of rawItems) {
+    const m = item.content.match(/^作废旧条[：:]\s*(.+)$/m);
+    if (m && m[1] && !m[1].trim().startsWith('无')) {
+      for (const cand of files) {
+        if (m[1].includes(cand)) obsoleteFiles.add(cand);
+      }
+    }
+  }
+
+  const nowMs = Date.now();
+  const candidates = [];
+  for (const item of rawItems) {
+    const reasons = [];
+    if (obsoleteFiles.has(item.file)) reasons.push('obsoleted_by_newer_entry');
+    const stMatch = item.content.match(/^(?:立场|standing)[：:]\s*([A-Za-z_-]+)/im);
+    if (stMatch) {
+      const st = stMatch[1].trim().toLowerCase();
+      if (st === 'superseded' || st === 'withdrawn') reasons.push(`standing_${st}`);
+    }
+    const dateMatch = item.file.match(/^(\d{4})(\d{2})(\d{2})-/);
+    let entryTimeMs = item.mtimeMs;
+    if (dateMatch) {
+      const parsedMs = Date.parse(`${dateMatch[1]}-${dateMatch[2]}-${dateMatch[3]}T00:00:00Z`);
+      if (Number.isFinite(parsedMs)) entryTimeMs = parsedMs;
+    }
+    const ageDays = (nowMs - entryTimeMs) / (24 * 3600 * 1000);
+    if (ageDays > maxAgeDays) {
+      reasons.push(`age_${Math.floor(ageDays)}d_gt_${maxAgeDays}d`);
+    }
+    if (reasons.length > 0) {
+      candidates.push({ ...item, reasons, age_days: Math.floor(ageDays) });
+    }
+  }
+
+  if (dryRun || candidates.length === 0) {
+    return {
+      ok: true,
+      action: 'prune',
+      card_id: cardId,
+      dry_run: dryRun,
+      max_age_days: maxAgeDays,
+      pruned_count: candidates.length,
+      pruned_files: candidates.map((c) => ({ filename: c.file, reasons: c.reasons, age_days: c.age_days })),
+    };
+  }
+
+  const now = formatNowLocal();
+  const prunedDir = assertWithinRoot(ctx.vaultRoot, path.join(ctx.vaultRoot, 'archive', 'pruned', cardId));
+  fs.mkdirSync(prunedDir, { recursive: true });
+  const prunedRecords = [];
+  for (const c of candidates) {
+    const origSha = sha256Text(c.content);
+    const destPath = assertWithinRoot(ctx.vaultRoot, path.join(prunedDir, c.file));
+    writeUtf8NoBom(destPath, c.content);
+    const verifySha = sha256Text(fs.readFileSync(destPath, 'utf8'));
+    if (verifySha !== origSha) {
+      throw new Error(`PRUNE_SHA_MISMATCH: ${c.file}`);
+    }
+    fs.unlinkSync(c.fullPath);
+    prunedRecords.push({
+      filename: c.file,
+      archive_path: path.relative(ctx.vaultRoot, destPath).replace(/\\/g, '/'),
+      sha256: verifySha,
+      reasons: c.reasons,
+      pruned_at: now.iso,
+    });
+  }
+  const metaPath = assertWithinRoot(ctx.vaultRoot, path.join(prunedDir, `prune_${now.idStamp}.meta.json`));
+  writeUtf8NoBom(metaPath, JSON.stringify({ card_id: cardId, max_age_days: maxAgeDays, pruned: prunedRecords }, null, 2) + '\n');
+  const idxRes = refreshCardIndex(cardDir);
+
+  return {
+    ok: true,
+    action: 'prune',
+    card_id: cardId,
+    dry_run: false,
+    max_age_days: maxAgeDays,
+    pruned_count: prunedRecords.length,
+    pruned_files: prunedRecords,
+    meta_path: metaPath,
+    index_sha256: idxRes?.sha256 || null,
+  };
+}
+
+function handleCardManage(ctx, args = {}) {
+  const action = String(args.action || '').trim().toLowerCase();
+  switch (action) {
+    case 'list':
+      return handleListCards(ctx);
+    case 'switch':
+      return handleSwitchCard(ctx, args);
+    case 'create':
+      return handleCreateCard(ctx, args);
+    case 'migrate':
+      return handleMigrateFromStarter(ctx, args);
+    default:
+      throw new Error(`INVALID_MANAGE_ACTION: "${action}" must be list|switch|create|migrate`);
+  }
+}
+
+function handleCardLog(ctx, args = {}) {
+  const target = String(args.target || '').trim().toLowerCase();
+  switch (target) {
+    case 'timeline':
+      return handleAppendTimeline(ctx, args);
+    case 'handoff':
+      return handleUpdateHandoff(ctx, args);
+    case 'module':
+      return handleWriteModule(ctx, args);
+    default:
+      throw new Error(`INVALID_LOG_TARGET: "${target}" must be timeline|handoff|module`);
+  }
+}
+
+async function handleCardSync(ctx, args = {}) {
+  const action = String(args.action || 'pull').trim().toLowerCase();
+  if (action === 'pull') return await handlePullLatest(ctx, args);
+  if (action === 'push') return await handlePushSync(ctx, args);
+  throw new Error(`INVALID_SYNC_ACTION: "${action}" must be pull|push`);
+}
+
+function handleCardDistill(ctx, args = {}) {
+  const action = String(args.action || '').trim().toLowerCase();
+  if (action === 'stage') return handleStageDistill(ctx, args);
+  if (action === 'promote') return handlePromoteStaging(ctx, args);
+  if (action === 'prune') return handlePruneTimeline(ctx, args);
+  throw new Error(`INVALID_DISTILL_ACTION: "${action}" must be stage|promote|prune`);
+}
+
 export const TOOLS = [
   {
-    name: 'pull_latest',
+    name: 'card_read',
     description:
-      'Compare or pull latest hub.index.json/HEAD short SHA from configured GitHub repo (offline_only safe fallback to local), or run 4-step conflict arbiter & one-click restore.',
+      'Read active card via two-level pointers (manifest, core, style examples, recent 5 non-superseded timeline entries, handoff summary, light card_toc, <=9,600B), or load a specific warm/cold module (e.g. world/lzh-hub, world/env_machines, dossier/evolution, <=6,000B) on demand.',
     inputSchema: {
       type: 'object',
       properties: {
-        offline_only: { type: 'boolean', description: 'Force local-fallback without remote call.' },
+        card_id: { type: 'string', description: 'Optional explicit card ID override.' },
+        box: { type: 'string', description: 'Optional box name (e.g. order/verify/research/output).' },
+        module: { type: 'string', description: 'Optional warm/cold module path (e.g. world/lzh-hub, world/incidents, dossier/evolution).' },
+        offset: { type: 'number', description: 'Optional character offset for paginated module reading.' },
+        skip_remote: { type: 'boolean', description: 'Skip pre-read remote sync check in hybrid/github mode.' },
+      },
+    },
+  },
+  {
+    name: 'card_search',
+    description:
+      'Zero-dependency bilingual (EN + CN 2-gram) BM25 search across all 7 card partitions (profile/timeline/boxes/models/evals/world/dossier). Filters superseded/withdrawn entries by default unless include_superseded=true. Returns <=4,000B.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Search query in Chinese and/or English.' },
+        card_id: { type: 'string' },
+        partition: { type: 'string', enum: ['profile', 'timeline', 'boxes', 'models', 'evals', 'world', 'dossier'] },
+        top_k: { type: 'number', description: 'Number of hits (default 5, max 20).' },
+        include_superseded: { type: 'boolean', description: 'Include superseded/withdrawn history entries (default false).' },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'card_manage',
+    description:
+      '4-in-1 card lifecycle tool: list cards, switch active card, create a new editable card (default activate=false; NEVER skip blind-test & standalone "好"), or migrate from readonly starter-disc.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'switch', 'create', 'migrate'] },
+        card_id: { type: 'string' },
+        new_card_id: { type: 'string' },
+        display_name: { type: 'string' },
+        owner: { type: 'string' },
+        core_rules: { description: 'Array or markdown string of 1..30 rules (for action=create).' },
+        style_examples_md: { type: 'string' },
+        terms_md: { type: 'string' },
+        boxes_template: { type: 'string', enum: ['none', 'planner-4box'] },
+        target_vault_path: { type: 'string' },
+        activate: { type: 'boolean', description: 'Default false; NEVER skip user blind-test and standalone "好" to set true.' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'card_log',
+    description:
+      '3-in-1 write tool: append immutable timeline entry (with standing: confirmed|tentative|withdrawn|superseded), update <=60-line HANDOFF.md (with confirmed_decisions[]), or controlled write to world/ & dossier/ (<=200 lines, cold backup, forbids profile/core.md). Auto-refreshes INDEX.md.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        target: { type: 'string', enum: ['timeline', 'handoff', 'module'] },
+        card_id: { type: 'string' },
+        author: { type: 'string' },
+        type: { type: 'string', enum: ['新判断', '口径变更', '雷区', '纠正', '架构决定', '卡住', '沉淀', '进化'] },
+        standing: { type: 'string', enum: ['confirmed', 'tentative', 'withdrawn', 'superseded'] },
+        short_title: { type: 'string' },
+        obsoletes: { type: 'string' },
+        quote: { type: 'string' },
+        change: { type: 'string' },
+        source_ref: { type: 'string' },
+        content: { type: 'string' },
+        host_model: { type: 'string' },
+        device: { type: 'string' },
+        goal: { type: 'string' },
+        done: { type: 'string' },
+        pitfalls: { type: 'string' },
+        next_step: { type: 'string' },
+        confirmed_decisions: { type: 'array', items: { type: 'string' } },
+        module_path: { type: 'string', description: 'Relative path under world/ or dossier/.' },
+        mode: { type: 'string', enum: ['overwrite', 'append'] },
+      },
+      required: ['target'],
+    },
+  },
+  {
+    name: 'card_sync',
+    description:
+      'Bidirectional sync with optimistic lock: pull remote updates/cold-bootstrap/run 4-step conflict arbiter & restore, or push local changes with expected_revision + writer_id + source_hash + revision lock (conflicts archived to archive/conflicts/, never silent overwrite).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['pull', 'push'] },
+        card_id: { type: 'string' },
+        offline_only: { type: 'boolean' },
         incoming_conflict: {
           type: 'object',
-          description: 'Optional conflict payload to run 4-step arbiter with dual snapshots & verdict.',
           properties: {
             relative_path: { type: 'string' },
             incoming_content: { type: 'string' },
@@ -2738,159 +4262,25 @@ export const TOOLS = [
           },
           required: ['relative_path', 'incoming_content'],
         },
-        restore_conflict_id: {
-          type: 'string',
-          description: 'Conflict ID under archive/conflicts/ to restore snapshot and verify SHA-256.',
-        },
-        restore_target: {
-          type: 'string',
-          enum: ['local', 'incoming', 'loser'],
-          description: 'Which snapshot to restore (default: local).',
-        },
+        restore_conflict_id: { type: 'string' },
+        restore_target: { type: 'string', enum: ['local', 'incoming', 'loser'] },
+        files: { type: 'array', items: { type: 'string' } },
+        expected_revision: { description: 'Expected remote blob SHA string or { [relPath]: sha } map.' },
+        writer_id: { type: 'string' },
+        revision: { type: 'number' },
+        commit_message: { type: 'string' },
       },
+      required: ['action'],
     },
   },
   {
-    name: 'read_active_card',
+    name: 'card_distill',
     description:
-      'Read active card via two-level pointers (manifest, core, style examples, recent 5 non-obsolete timeline entries, staging count) with min_player_version fallback to readonly starter-disc.',
+      '3-in-1 governance & maintenance tool: stage_distill (with mandatory deletion_table), promote_staging (4 hard gates incl. independent exam >=90 + user_confirmed_hao=true), or prune (>90d/superseded timeline entries archived to archive/pruned/).',
     inputSchema: {
       type: 'object',
       properties: {
-        card_id: { type: 'string', description: 'Optional explicit card ID override.' },
-        box: { type: 'string', description: 'Optional box name (e.g. order/verify/research/output).' },
-        skip_remote: {
-          type: 'boolean',
-          description: 'Skip pre-read remote sync check in hybrid/github mode (default: false).',
-        },
-      },
-    },
-  },
-  {
-    name: 'list_cards',
-    description: 'List all vault cards, built-in readonly starter-disc, copyable templates, and active card.',
-    inputSchema: { type: 'object', properties: {} },
-  },
-  {
-    name: 'switch_card',
-    description: 'Verify compatibility of target card and update active_card in hub.index.json.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        card_id: { type: 'string', description: 'Target card ID to activate.' },
-      },
-      required: ['card_id'],
-    },
-  },
-  {
-    name: 'append_timeline',
-    description:
-      'Append a new immutable timeline entry (blocks starter-disc writes, path traversal, and PII/secrets).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        card_id: { type: 'string' },
-        author: { type: 'string' },
-        type: {
-          type: 'string',
-          enum: ['新判断', '口径变更', '雷区', '纠正', '架构决定', '卡住', '沉淀', '进化'],
-        },
-        short_title: { type: 'string' },
-        obsoletes: { type: 'string' },
-        quote: { type: 'string' },
-        change: { type: 'string' },
-      },
-      required: ['type', 'short_title', 'quote', 'change'],
-    },
-  },
-  {
-    name: 'migrate_from_starter',
-    description:
-      'Safely clone built-in readonly defaults/starter-disc into a new editable personal card without modifying starter-disc.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        new_card_id: { type: 'string' },
-        display_name: { type: 'string' },
-        owner: { type: 'string' },
-        target_vault_path: { type: 'string' },
-        activate: { type: 'boolean' },
-      },
-      required: ['new_card_id'],
-    },
-  },
-  {
-    name: 'run_exam_check',
-    description:
-      'Load evals/exam_100.md and score_log.md; optionally record an independent scorer result (supports cross-model judge, independent-session:<label>, or user-manual; strictly blocks self-scoring where scorer === tested_model).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        card_id: { type: 'string' },
-        record_score: {
-          type: 'object',
-          properties: {
-            tested_model: { type: 'string' },
-            scorer: { type: 'string' },
-            total_score: { type: 'number' },
-            redline_errors: { type: 'number' },
-            notes: { type: 'string' },
-          },
-          required: ['tested_model', 'scorer', 'total_score', 'redline_errors'],
-        },
-      },
-    },
-  },
-  {
-    name: 'update_handoff',
-    description:
-      'Update <card>/timeline/HANDOFF.md cross-agent handoff sheet (strictly <=60 lines, blocks readonly starter-disc, path traversal, and PII/secrets, verifies readback SHA-256).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        card_id: { type: 'string' },
-        content: { type: 'string', description: 'Full Markdown handoff content (<=60 lines).' },
-        host_model: { type: 'string' },
-        device: { type: 'string' },
-        goal: { type: 'string' },
-        done: { type: 'string' },
-        pitfalls: { type: 'string' },
-        next_step: { type: 'string' },
-      },
-    },
-  },
-  {
-    name: 'create_card',
-    description:
-      'Atomically create a new editable 4-partition personal card (blocks starter-disc overwrite, enforces 1..30 core rules and 0 privacy/secret hits, optionally clones planner-4box, registers in hub.index.json with SHA-256 readback verification).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        card_id: { type: 'string', description: 'Card ID matching ^[a-z0-9][a-z0-9-_]{1,31}$.' },
-        display_name: { type: 'string' },
-        owner: { type: 'string' },
-        core_rules: {
-          description: 'Array of 1..30 rule strings OR markdown rules text (1..30 rules).',
-        },
-        style_examples_md: { type: 'string' },
-        terms_md: { type: 'string' },
-        boxes_template: { type: 'string', enum: ['none', 'planner-4box'] },
-        activate: {
-          type: 'boolean',
-          description:
-            '默认 false；警告：严禁跳过用户试聊并单独回「好」直接设为 true（Default: false; NEVER skip user blind-test chat and explicit standalone "好" confirmation to set activate=true directly）。',
-        },
-      },
-      required: ['card_id', 'display_name', 'core_rules'],
-    },
-  },
-  {
-    name: 'stage_distill',
-    description:
-      'Scan non-obsolete timeline entries of a non-readonly card, validate proposed_core_md (<=30 rules, 0 secrets) + required non-empty deletion_table, and stage proposal + .meta.json in vault/staging/.',
-    inputSchema: {
-      type: 'object',
-      properties: {
+        action: { type: 'string', enum: ['stage', 'promote', 'prune'] },
         card_id: { type: 'string' },
         proposed_core_md: { type: 'string' },
         deletion_table: {
@@ -2906,55 +4296,91 @@ export const TOOLS = [
           },
         },
         summary: { type: 'string' },
+        proposal_file: { type: 'string' },
+        user_confirmed_hao: { type: 'boolean' },
+        user_confirm_quote: { type: 'string' },
+        max_age_days: { type: 'number' },
+        dry_run: { type: 'boolean' },
       },
-      required: ['proposed_core_md', 'deletion_table', 'summary'],
+      required: ['action'],
     },
   },
   {
-    name: 'promote_staging',
+    name: 'card_exam',
     description:
-      'Promote a staged proposal through 4 hard gates (readonly starter lock, staging confinement + deletion_table + non-stale base SHA, independent passing exam >=90/redline=0, explicit user_confirmed_hao=true & quote), creating cold backup & archiving proposal.',
+      'Load evals/exam_100.md or evals/recall_20.md, run blind BM25 recall_20 evaluation, or record an independent scorer result (strictly blocks self-scoring where scorer === tested_model).',
     inputSchema: {
       type: 'object',
       properties: {
-        proposal_file: { type: 'string', description: 'Staged proposal filename or ID under staging/.' },
         card_id: { type: 'string' },
-        user_confirmed_hao: { type: 'boolean' },
-        user_confirm_quote: { type: 'string' },
+        exam_type: { type: 'string', enum: ['exam_100', 'recall_20'] },
+        run_blind_eval: { type: 'boolean' },
+        record_score: {
+          type: 'object',
+          properties: {
+            tested_model: { type: 'string' },
+            scorer: { type: 'string' },
+            total_score: { type: 'number' },
+            redline_errors: { type: 'number' },
+            notes: { type: 'string' },
+          },
+          required: ['tested_model', 'scorer', 'total_score', 'redline_errors'],
+        },
       },
-      required: ['proposal_file', 'user_confirmed_hao', 'user_confirm_quote'],
     },
   },
 ];
 
-export async function dispatchToolCall(name, args) {
+const LEGACY_TOOL_ALIASES = {
+  read_active_card: { tool: 'card_read', patch: {} },
+  list_cards: { tool: 'card_manage', patch: { action: 'list' } },
+  switch_card: { tool: 'card_manage', patch: { action: 'switch' } },
+  create_card: { tool: 'card_manage', patch: { action: 'create' } },
+  migrate_from_starter: { tool: 'card_manage', patch: { action: 'migrate' } },
+  append_timeline: { tool: 'card_log', patch: { target: 'timeline' } },
+  update_handoff: { tool: 'card_log', patch: { target: 'handoff' } },
+  pull_latest: { tool: 'card_sync', patch: { action: 'pull' } },
+  stage_distill: { tool: 'card_distill', patch: { action: 'stage' } },
+  promote_staging: { tool: 'card_distill', patch: { action: 'promote' } },
+  run_exam_check: { tool: 'card_exam', patch: { exam_type: 'exam_100' } },
+};
+
+export async function dispatchToolCall(name, args = {}) {
   const ctx = getRuntimeContext();
-  switch (name) {
-    case 'pull_latest':
-      return await handlePullLatest(ctx, args);
-    case 'read_active_card':
-      return await handleReadActiveCard(ctx, args);
-    case 'list_cards':
-      return handleListCards(ctx);
-    case 'switch_card':
-      return handleSwitchCard(ctx, args);
-    case 'append_timeline':
-      return handleAppendTimeline(ctx, args);
-    case 'migrate_from_starter':
-      return handleMigrateFromStarter(ctx, args);
-    case 'run_exam_check':
-      return handleRunExamCheck(ctx, args);
-    case 'update_handoff':
-      return handleUpdateHandoff(ctx, args);
-    case 'create_card':
-      return handleCreateCard(ctx, args);
-    case 'stage_distill':
-      return handleStageDistill(ctx, args);
-    case 'promote_staging':
-      return handlePromoteStaging(ctx, args);
+  const alias = LEGACY_TOOL_ALIASES[name];
+  const resolvedName = alias ? alias.tool : name;
+  const resolvedArgs = alias ? { ...args, ...alias.patch } : args;
+
+  let res;
+  switch (resolvedName) {
+    case 'card_read':
+      res = await handleReadActiveCard(ctx, resolvedArgs);
+      break;
+    case 'card_search':
+      res = handleCardSearch(ctx, resolvedArgs);
+      break;
+    case 'card_manage':
+      res = handleCardManage(ctx, resolvedArgs);
+      break;
+    case 'card_log':
+      res = handleCardLog(ctx, resolvedArgs);
+      break;
+    case 'card_sync':
+      res = await handleCardSync(ctx, resolvedArgs);
+      break;
+    case 'card_distill':
+      res = handleCardDistill(ctx, resolvedArgs);
+      break;
+    case 'card_exam':
+      res = handleRunExamCheck(ctx, resolvedArgs);
+      break;
     default:
       throw new Error(`UNKNOWN_TOOL: ${name}`);
   }
+  if (alias && res && typeof res === 'object' && !Array.isArray(res)) {
+    res.deprecated_alias = { called: name, replacement: resolvedName };
+  }
+  return res;
 }
 
 async function handleJsonRpcRequest(msg) {
@@ -2987,6 +4413,19 @@ async function handleJsonRpcRequest(msg) {
     const toolArgs = params?.arguments || {};
     try {
       const data = await dispatchToolCall(toolName, toolArgs);
+      const isErr = Boolean(data && typeof data === 'object' && data._mcpIsError);
+      if (isErr) {
+        const clean = { ...data };
+        delete clean._mcpIsError;
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: [{ type: 'text', text: JSON.stringify(clean) }],
+            isError: true,
+          },
+        };
+      }
       return {
         jsonrpc: '2.0',
         id,

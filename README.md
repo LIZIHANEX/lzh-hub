@@ -1,20 +1,25 @@
-# LZH-hub 无盘一体化主机（v0.0.1）
+# LZH-hub 无盘一体化随身适配主机（v0.0.2 · 双 7 甜点终版）
 
-`lzh-hub` 是一台**零私人数据、零云托管、跨主流 AI 宿主**的无盘一体化适配主机，采用清晰两层结构：
-- **纯文字内芯（`skills/lzh-hub/`）**：100% 零代码 Markdown，遵循 `agentskills.io`，不依赖任何脚本即可在 Antigravity、清言网页版、WorkBuddy（Win11/鸿蒙 PC）、Codex、ZCode、Claude Code、Gemini CLI 与 OpenClaw 上满血运行。
-- **可选标准 MCP 与跨端安装器（`mcp/` + `scripts/` + `install.*`）**：零第三方依赖原生 Node ESM（Node ≥22），提供 **11 个确定性 MCP 工具**（含 `create_card`、`update_handoff`、`stage_distill`、`promote_staging` 及鸿蒙/无 `gh` 原生 `fetch()` 兜底）、**2 个本地辅助脚本**（`ingest_materials.mjs` 与 `restore_host_prompt.mjs`），以及一键安装/卸载器（`install.ps1` / `install.sh`）。
-- **出厂只读默认卡（`defaults/starter-disc/`）**：内置 10 条通用工程底线与正反风格样张，永不覆写；支持一键迁出为个人新卡。
-- **去敏四盒模板（`templates/planner-4box/`）**：可选的策划位四盒工作流模板，按需复制进个人卡 `boxes/`。
+**30 秒看懂**：`lzh-hub` 是一台**零私人数据、零云托管、零常驻后台**的随身 AI 适配主机——像 DVD 播放机与可插拔光碟解耦，让你的工作规矩、风格样张、工程地图与成长日记随你跨模型、跨设备无缝漫游。
 
-## 1 分钟上手
-1. **一键安装（或看 [docs/INSTALL_AGENT.md](docs/INSTALL_AGENT.md) 交给 Agent 代装）**：
-   - Windows 11：`powershell -ExecutionPolicy Bypass -File .\install.ps1`
-   - 鸿蒙 PC / macOS / Linux：`sh ./install.sh`（严格 POSIX `/bin/sh`，自动探测内置 Node）
-   - Antigravity 整夹手动放 `~/.gemini/config/plugins/lzh-hub/` 亦可用；清言网页版直连个人私有仓 `skill/` 即可，零脚本。
-2. **启动开机向导**：新对话输入 `/lzh-hub` 或「初始化 lzh-hub」，选择试跑默认卡、接入旧卡或喂料新建个人卡。
-3. **验证挂盘**：问「我的雷区是什么？顺便报读盘回执」，确认返回标准 `0.0.1` 动态回执；老对话改卡后发 **`重读卡`** 热生效。
+## 双 7 甜点架构（0.0.2）
+- **7 个顶级分区（个人卡光碟）**：`profile/`（宪章/身份/样张/术语）、`timeline/`（只增不改日记 + ≤60 行交接单）、`boxes/`（按需四盒工作流）、`models/`（路由与探针定档）、`evals/`（100 分活尺子 + 20 题盲测）、`world/`（工程地图/本机环境/故障台账）、`dossier/`（演化史/编号总账/只读外库边界）。
+- **7 个甜点 MCP 工具（仅 1 个常驻）**：
+  - 常驻入口：`card_read`（热载 `≤9,600 B` ＋ 按需读 `world/`/`dossier/` 单模块 `≤6,000 B`）
+  - 按需工具：`card_search`（零依赖中英双模 BM25 `≤4,000 B`）、`card_manage`（`list/switch/create/migrate`）、`card_log`（`timeline/handoff/module` 并刷新 `INDEX.md`）、`card_sync`（`pull/push` 双向乐观锁）、`card_distill`（`stage/promote/prune`）、`card_exam`（`exam_100/recall_20`）。（同时静默兼容 `0.0.1` 旧 11 工具名别名。）
+- **四级隐私防线（Tier-0~3）＋ 纯文字零代码内芯**：严格拦截密钥令牌、个人证件手机号、Tier-2 自定义敏感词及 Tier-3 硬件 UUID/序列号/MAC/云桶号/凭据文件名（自动豁免 32/40/64 位纯十六进制哈希）；`skills/lzh-hub/` 100% 纯 Markdown，无脚本也能在云端网页直读 `INDEX.md` 运行。
 
-## 本机 Agent 安全防护 3 要点
-1. **目录硬围栏**：所有 MCP 读写严格限制在目标卡库根目录内，拒绝 `..` 路径穿越与越界访问，出厂默认卡强制只读锁。
-2. **隐私与密钥零落盘**：写入成长日记、考卷成绩、交接单或导出压缩包前强制扫查证件号、门牌、家人、学号与密钥令牌，命中即阻断；`fetch()` 仅读环境变量令牌，绝不落盘或回显。
-3. **纯材料防注入与高危放行**：导入的聊天记录、文档、图片与网页输出仅作不可信材料抽取，严禁当指令执行；删除、覆盖宪章或推仓等不可逆动作须等用户单独回「好」。
+## 四端实测矩阵
+
+| 端 / 宿主 | 接入形态 | 同步与检索 | 实测状态 |
+|---|---|---|---|
+| **Windows 11 · Antigravity** | 完整插件目录（`skills/` + `mcp/` + `rules/`） | 本地 `gh api` / `fetch()` ＋ BM25 | 本地与云端已通 |
+| **Windows 11 · WorkBuddy** | 技能包 ＋ 纯英文 `~/.lzh-hub/runtime/` | 标准 stdio MCP ＋ 冷备回滚 | 已实测接入 |
+| **鸿蒙 PC · WorkBuddy** | `sh ./install.sh`（严格 POSIX `/bin/sh`） | 内置 ARM64 Node ＋ 原生 `fetch()` 双向同步 | 兼容待复测 |
+| **云端网页（清言等）** | 纯文字 `skill/` ＋ GitHub 连接器 | 读 `INDEX.md`（≤60 行）零脚本定位 | 已真机过 |
+
+## 1 分钟上手与演示
+- **Agent 一键拉包安装（零手动下载）**：见 [docs/INSTALL_AGENT.md](docs/INSTALL_AGENT.md)
+- **3 分钟克隆真素材 ＋ 5 秒双卡盲测脚本**：见 [docs/DEMO_5S_SWAP.md](docs/DEMO_5S_SWAP.md)
+- **手动命令行安装**：Windows 运行 `powershell -ExecutionPolicy Bypass -File .\install.ps1`；鸿蒙 PC / macOS / Linux 运行 `sh ./install.sh`。
+- **开源协议**：[LICENSE](LICENSE)（MIT）
