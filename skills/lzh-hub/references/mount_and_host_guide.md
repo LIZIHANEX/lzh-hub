@@ -1,8 +1,11 @@
-# 挂载地盘、多宿主＋鸿蒙 PC 接入与四级安全防护
+# 挂载地盘、全 OS 多宿主接入（10→20→30 继承）与四级安全防护
 
-## 一、双轨地盘、两级指针与两层架构
-开发者绝不托管用户数据，卡库只落在用户掌控的地盘（两轨目录 100% 同构）：
-- **架构分层**：`skills/lzh-hub/` 为**纯文字零代码内芯**（无脚本亦可直接在各端读卡）；`mcp/` 与 `scripts/` 为**可选本地工具链**（需 Node ≥22，提供 **7 个甜点 MCP 工具**、四级脱敏切片引擎、提示词冷备与一键安装）。
+## 一、双轨 10→20→30 继承、两级指针与随身卡包架构
+开发者绝不托管用户数据，卡包只落在用户掌控的地盘（两轨目录 100% 同构）：
+- **双轨 10→20→30 继承用法**：
+  1. **纯本地卡包（U 盘/同步盘）**：换机须**整包拷贝整个卡包目录**（含 `hub.index.json`、`cardpack.manifest.json`、主卡 `cards/` 与全能副卡 `subcards/`），并严格保持单机写入；升级副卡 `methods/` 时绝不覆盖 `state/`。
+  2. **个人 GitHub 私有仓**：配置一次 Fine-grained PAT（仅保存在环境变量，绝不写盘），任意新机装好播放器即自动 `pull` 继承 `10→20→30`、收口 `push` 交棒，并可加 `--install-subcards` 一键将副卡技能安全装入宿主。
+- **架构分层**：`skills/lzh-hub/` 为**纯文字零代码内芯**（无脚本亦可直接在各端读卡）；`mcp/` 与 `scripts/` 为**可选本地工具链**（需 Node ≥22，提供 **7 个甜点 MCP 工具**、四级脱敏切片引擎、提示词冷备与全 OS 安装器）。
 - **本机默认共享目录**：`~/.lzh-hub/`（同机多项目、多宿主共享同一套 `runtime/`、`mount.json` 与 `vault/`）。
 - **3 级 `mount.json` 查找链**：`process.env.LZH_HUB_MOUNT_PATH` → `<pluginRoot>/mount.json` → `~/.lzh-hub/mount.json`：
 ```json
@@ -13,23 +16,24 @@
   "github_repo": "YOUR_USER/YOUR_PRIVATE_REPO",
   "github_branch": "main",
   "sync_before_read": true,
-  "version": "0.0.2"
+  "version": "0.0.3"
 }
 ```
-- **第 2 级指针**：卡库根部 `hub.index.json` 记录 `active_card` 与卡片清单；老对话发 **`重读卡`** 立即热刷新。
+- **第 2 级指针**：卡库根部 `hub.index.json` 与 `cardpack.manifest.json` 统管主卡与唯一全能副卡 `subcards/weapons-pack`；老对话发 **`重读卡`** 立即热刷新。
 - **只读默认卡 3 级兜底链**：`~/.lzh-hub/runtime/defaults/starter-disc/` → `<pluginRoot>/defaults/starter-disc/` → `./assets/starter-disc/`。
 
-## 二、一键安装与多宿主精准接入
-> **推荐 1 分钟装机**：Windows 运行 `powershell -ExecutionPolicy Bypass -File .\install.ps1`，鸿蒙 PC / macOS / Linux 运行 `sh ./install.sh`，或把 `<pluginRoot>/docs/INSTALL_AGENT.md` 里的指令发给任意 Agent 自动安装（改 `mcp.json` 前强制冷备，绝不强杀客户端）。
+## 二、一键安装与全 OS 多宿主精准接入
+> **推荐 1 分钟装机**：Windows 运行 `powershell -ExecutionPolicy Bypass -File .\install.ps1`，macOS / Linux / 鸿蒙 PC / Android `DSH Go` & Termux 运行 `sh ./install.sh`（按需追加 `--install-subcards` 同步装副卡纯文字技能，安装前跑白名单与隐私安检且绝不覆盖 `state/`）。改配置前强制冷备，绝不强杀客户端。
 
-| 宿主 | 接入方式 | MCP / 同步管道 | 状态标注 |
+| 宿主 / 端 | 接入方式 | MCP / 同步管道 | 状态标注 |
 |---|---|---|---|
-| **1. Antigravity** | `player/lzh-hub/` 放 `~/.gemini/config/plugins/lzh-hub/` | 原生读 `mcp_config.json`（7 甜点工具） | 已真机过 |
+| **1. Antigravity（Win/macOS）** | `player/lzh-hub/` 放 `~/.gemini/config/plugins/lzh-hub/` | 原生读 `mcp_config.json`（7 甜点工具） | 已真机过 |
 | **2. 清言网页版** | 直读云端私有仓 `skill/`＋用户自连 GitHub 连接器 | 纯文字零脚本＋读 `INDEX.md` 直达 | 已真机过 |
 | **3. WorkBuddy（Win11）** | `skills/lzh-hub/` 放 `~/.workbuddy/skills/lzh-hub/` | `~/.workbuddy/mcp.json` 指向纯英文运行时 | 已实测接入 |
-| **4. WorkBuddy（鸿蒙 PC）** | `sh ./install.sh` 自动部署 skill 与运行时 | 内置 Node 绝对路径＋原生 `fetch()` 双向同步 | 兼容待复测 |
-| **5. Codex / Claude / Gemini CLI** | `skills/lzh-hub/` 放 `~/.codex`、`~/.claude` 或 `~/.gemini/skills` | 可选挂 `lzh-hub-mcp.mjs` | 沙箱过、待真机 |
-| **6. ZCode / agentskills.io 通用** | 拷贝 `skills/lzh-hub/` 至宿主技能目录 | 按宿主支持可选挂 | 文档过、待真机 |
+| **4. 鸿蒙 PC（HarmonyOS `aarch64`）** | `sh ./install.sh` 自动部署 skill 与运行时 | 内置 Node 绝对路径＋原生 `fetch()` 双向同步 | 兼容待复测 |
+| **5. macOS（`darwin`）** | `sh ./install.sh --hosts antigravity,claude,codex,cursor` | zsh/Homebrew Node＋`gh api` / `fetch()` | 沙箱过、待真机 |
+| **6. Android（`DSH Go` / Termux）** | `sh ./install.sh --hosts dsh-go,termux,claude,codex` | 免 Root Ubuntu+Node / Termux＋省流 `skip_subcard_methods` | 沙箱过、待真机 |
+| **7. Cursor / Codex / Claude / Gemini** | `skills/lzh-hub/` 放各自 `~/.*/skills/lzh-hub/` | 按宿主支持可选挂 `lzh-hub-mcp.mjs` | 沙箱过、待真机 |
 
 ### 鸿蒙 PC（HarmonyOS `aarch64`）实测接入与 404 排雷
 1. **严格 POSIX `/bin/sh` 兼容**：鸿蒙 PC 使用 toybox `sh`（不支持 `[[ ]]`、数组等 bash 语法），请直接执行 `sh ./install.sh`（自动探测内置 Node `/data/storage/el1/bundle/libs/arm64/node/bin/node` 与用户目录 `/storage/Users/currentUser`）。

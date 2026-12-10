@@ -1,4 +1,4 @@
-# LZH-hub 0.0.2 Windows One-Click Installer (PowerShell 5.1, pure ASCII, no BOM)
+# LZH-hub 0.0.3 Windows One-Click Installer (PowerShell 5.1, pure ASCII, no BOM)
 $ErrorActionPreference = "Stop"
 
 function Find-NodeExe {

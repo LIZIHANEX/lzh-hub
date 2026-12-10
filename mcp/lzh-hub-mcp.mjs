@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * LZH-hub built-in zero-dependency stdio MCP server (JSON-RPC 2.0, Node ESM).
- * Version: 0.0.2 | Zero background timers | Strict vault root sandbox.
+ * Version: 0.0.3 | Zero background timers | Strict vault root sandbox.
  */
 
 import fs from 'node:fs';
@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 
 const execFileAsync = promisify(execFile);
 
-export const PLAYER_VERSION = '0.0.2';
+export const PLAYER_VERSION = '0.0.3';
 const SERVER_NAME = 'lzh-hub-mcp';
 const SUPPORTED_PROTOCOL = '2024-11-05';
 
@@ -178,7 +178,7 @@ export function scanPrivacyAndSecrets(text) {
     { name: 'private_key_block', re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
     {
       name: 'explicit_secret_assignment',
-      re: /(?:api[_-]?key|secret[_-]?key|access[_-]?token|client[_-]?secret|password|passwd|auth[_-]?token|密钥|秘钥|令牌|密码|口令)\s*[:=：]\s*[A-Za-z0-9_\-./+]{8,}/i,
+      re: /(?:api[_-]?key|secret[_-]?key|access[_-]?token|client[_-]?secret|password|passwd|auth[_-]?token|密钥|秘钥|令牌|密码|口令)\s*[:=：]\s*(?!YOUR_[A-Z0-9_]+|os\.getenv|args\.[a-z_]+|Optional\[)[A-Za-z0-9_\-./+]{8,}/i,
     },
     {
       name: 'cn_id_card',
@@ -946,7 +946,123 @@ function listCardPartitionFiles(cardDir, subDirRel) {
   return out;
 }
 
-function buildCardToc(cardDir) {
+function detectSchemaStatus(versionStr) {
+  const v = String(versionStr || '').trim();
+  if (v.startsWith('0.0.3')) return 'v0.0.3_compatible';
+  if (v.startsWith('0.0.2')) return 'v0.0.2_compatible';
+  return 'v0.0.1_compatible';
+}
+
+function listSubcardFiles(dirPath, rootBase) {
+  if (!fs.existsSync(dirPath) || !fs.statSync(dirPath).isDirectory()) return [];
+  const out = [];
+  (function walk(cur) {
+    for (const entry of fs.readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.isSymbolicLink() || entry.name.startsWith('.')) continue;
+      const full = path.join(cur, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile()) {
+        out.push({
+          rel: path.relative(rootBase, full).replace(/\\/g, '/'),
+          bytes: fs.statSync(full).size,
+        });
+      }
+    }
+  })(dirPath);
+  return out;
+}
+
+function readCardpackManifest(vaultRoot) {
+  if (!vaultRoot) return null;
+  const mp = path.join(vaultRoot, 'cardpack.manifest.json');
+  if (!fs.existsSync(mp)) return null;
+  try {
+    return readJsonFile(mp);
+  } catch {
+    return null;
+  }
+}
+
+function collectSubcardStats(vaultRoot, entry = {}) {
+  const safeId = assertSafeSegment(entry.id || 'weapons-pack', 'subcard_id');
+  const relPath = entry.path ? assertSafeRelativePath(entry.path) : `subcards/${safeId}`;
+  const subDir = assertWithinRoot(vaultRoot, path.join(vaultRoot, ...relPath.split('/')));
+  const manifestPath = path.join(subDir, 'subcard.json');
+  const subManifest = fs.existsSync(manifestPath) ? readJsonFile(manifestPath) : {};
+
+  const methodsDir = path.join(subDir, 'methods');
+  const stateDir = path.join(subDir, 'state');
+  const methodsFiles = listSubcardFiles(methodsDir, subDir);
+  const stateFiles = listSubcardFiles(stateDir, subDir);
+  const rootFiles = fs.existsSync(subDir)
+    ? fs
+        .readdirSync(subDir, { withFileTypes: true })
+        .filter((e) => e.isFile())
+        .map((e) => ({ rel: e.name, bytes: fs.statSync(path.join(subDir, e.name)).size }))
+    : [];
+
+  const methodsBytes = methodsFiles.reduce((a, b) => a + b.bytes, 0);
+  const stateBytes = stateFiles.reduce((a, b) => a + b.bytes, 0);
+  const totalBytes = methodsBytes + stateBytes + rootFiles.reduce((a, b) => a + b.bytes, 0);
+  const budgetMb = Number(entry.size_budget_mb || subManifest.size_budget_mb || 2.5);
+
+  const stateSlots = {};
+  const stateEntries = [];
+  if (fs.existsSync(stateDir) && fs.statSync(stateDir).isDirectory()) {
+    for (const slotEntry of fs.readdirSync(stateDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (!slotEntry.isDirectory() || slotEntry.name.startsWith('.')) continue;
+      const slotDir = path.join(stateDir, slotEntry.name);
+      const files = fs
+        .readdirSync(slotDir, { withFileTypes: true })
+        .filter((f) => f.isFile() && f.name.endsWith('.md') && f.name.toLowerCase() !== 'readme.md')
+        .map((f) => f.name)
+        .sort();
+      stateSlots[slotEntry.name] = files.length;
+      for (const fn of files) stateEntries.push(`state/${slotEntry.name}/${fn}`);
+    }
+  }
+
+  const routerPath = path.join(methodsDir, 'router_15.md');
+  const skillsDir = path.join(methodsDir, 'skills');
+  const skillNames = fs.existsSync(skillsDir)
+    ? fs
+        .readdirSync(skillsDir, { withFileTypes: true })
+        .filter((e) => e.isDirectory())
+        .map((e) => e.name)
+        .sort()
+    : [];
+
+  return {
+    id: subManifest.id || safeId,
+    name: subManifest.name || entry.name || safeId,
+    version: subManifest.version || entry.version || PLAYER_VERSION,
+    path: relPath,
+    mutability: subManifest.mutability || entry.mutability || 'hybrid_methods_and_state',
+    exists: fs.existsSync(subDir),
+    total_bytes: totalBytes,
+    total_mb: Number((totalBytes / (1024 * 1024)).toFixed(3)),
+    size_budget_mb: budgetMb,
+    within_budget: totalBytes < budgetMb * 1024 * 1024,
+    methods: {
+      files_count: methodsFiles.length,
+      bytes: methodsBytes,
+      has_router_15: fs.existsSync(routerPath),
+      router_15_lines: fs.existsSync(routerPath) ? fs.readFileSync(routerPath, 'utf8').trimEnd().split(/\r?\n/).length : 0,
+      has_tools_blueprint: fs.existsSync(path.join(methodsDir, 'tools_blueprint.json')),
+      skills_count: skillNames.length,
+      skills: skillNames,
+    },
+    state: {
+      slots: stateSlots,
+      entries_count: stateEntries.length,
+      bytes: stateBytes,
+      entries: stateEntries,
+    },
+    manifest: subManifest,
+  };
+}
+
+function buildCardToc(cardDir, vaultRoot = null) {
   const worldDir = path.join(cardDir, 'world');
   const dossierDir = path.join(cardDir, 'dossier');
   const world = [];
@@ -978,12 +1094,23 @@ function buildCardToc(cardDir) {
       openIncidents = openBullets.length;
     }
   }
-  return {
+  const toc = {
     world,
     dossier,
     open_incidents: openIncidents,
     has_index: fs.existsSync(path.join(cardDir, 'INDEX.md')),
   };
+  if (vaultRoot) {
+    const cpManifest = readCardpackManifest(vaultRoot);
+    const subEntries = Array.isArray(cpManifest?.subcards) ? cpManifest.subcards : [];
+    if (subEntries.length > 0) {
+      toc.subcards = subEntries.map((s) => {
+        const stats = collectSubcardStats(vaultRoot, s);
+        return { id: stats.id, ver: stats.version, state: stats.state.entries_count };
+      });
+    }
+  }
+  return toc;
 }
 
 export function refreshCardIndex(cardDir) {
@@ -1002,15 +1129,22 @@ export function refreshCardIndex(cardDir) {
   const dossierFiles = listCardPartitionFiles(cardDir, 'dossier');
   const tlInfo = readTimelineEntries(cardDir, 5);
 
+  const vaultRootGuess = path.resolve(cardDir, '..', '..');
+  const hasCardpack = fs.existsSync(path.join(vaultRootGuess, 'cardpack.manifest.json'));
   const lines = [
     `# ${cardId} 全卡导航（INDEX，≤60 行）`,
     '',
     `- 版本：\`${manifest.version || PLAYER_VERSION}\`｜更新：${now.dateTime}｜7 分区：profile / timeline / boxes / models / evals / world / dossier`,
+  ];
+  if (hasCardpack) {
+    lines.push('- **随身卡包副卡**：`cardpack.manifest.json` → `subcards/weapons-pack`（`methods/router_15.md` 15 行路由 · `state/{cairn,gotchas,eval-history}` 活继承）');
+  }
+  lines.push(
     `- **profile/**：${profileFiles.map((f) => `\`${f}\``).join(' · ') || '无'}`,
     `- **boxes/**：${boxFiles.map((f) => `\`${f}\``).join(' · ') || '无'}`,
     `- **models/ & evals/**：${[...modelFiles, ...evalFiles].map((f) => `\`${f}\``).join(' · ') || '无'}`,
-    `- **timeline/**：活跃 \`${tlInfo.totalActive}\` 条（最新 \`${tlInfo.latestFile}\`），交接单 \`timeline/HANDOFF.md\``,
-  ];
+    `- **timeline/**：活跃 \`${tlInfo.totalActive}\` 条（最新 \`${tlInfo.latestFile}\`），交接单 \`timeline/HANDOFF.md\``
+  );
 
   lines.push('', '## world/（工程与本机地图）');
   if (worldFiles.length === 0) {
@@ -1074,6 +1208,7 @@ function readSyncState(vaultRoot) {
     last_synced_branch: '',
     last_synced_card: '',
     last_synced_schema_status: '',
+    last_synced_skip_subcard_methods: false,
     files: {},
   };
   if (!fs.existsSync(p)) return empty;
@@ -1087,6 +1222,7 @@ function readSyncState(vaultRoot) {
       last_synced_branch: typeof data?.last_synced_branch === 'string' ? data.last_synced_branch : '',
       last_synced_card: typeof data?.last_synced_card === 'string' ? data.last_synced_card : '',
       last_synced_schema_status: typeof data?.last_synced_schema_status === 'string' ? data.last_synced_schema_status : '',
+      last_synced_skip_subcard_methods: Boolean(data?.last_synced_skip_subcard_methods),
       files: data?.files && typeof data.files === 'object' ? data.files : {},
     };
   } catch {
@@ -1379,7 +1515,7 @@ function createRemoteProvider(ctx) {
   };
 }
 
-function classifyBootstrapPath(rawPath, remoteActiveCard) {
+function classifyBootstrapPath(rawPath, remoteActiveCard, { skipSubcardMethods = false } = {}) {
   if (typeof rawPath !== 'string' || !rawPath) {
     return { eligible: false, safe: false, reason: 'EMPTY_PATH' };
   }
@@ -1394,16 +1530,44 @@ function classifyBootstrapPath(rawPath, remoteActiveCard) {
     return { eligible: true, safe: false, reason: `READONLY_STARTER_LOCK: "${rawPath}"` };
   }
   const cardPrefix = `cards/${remoteActiveCard}/`;
-  const isTarget = rawPath.startsWith(cardPrefix) || rawPath.startsWith('staging/');
+  const isSubcard = rawPath === 'cardpack.manifest.json' || rawPath.startsWith('subcards/');
+  if (skipSubcardMethods && /^subcards\/[^/]+\/methods\//.test(rawPath)) {
+    return { eligible: false, safe: true, reason: 'SKIP_SUBCARD_METHODS' };
+  }
+  const isTarget = rawPath.startsWith(cardPrefix) || rawPath.startsWith('staging/') || isSubcard;
   if (!isTarget) {
     return { eligible: false, safe: true, reason: 'OUT_OF_CARD_SCOPE' };
   }
   return { eligible: true, safe: true, path: rawPath };
 }
 
-async function bootstrapFromRemote(ctx, remote, remoteIndexRes, remoteIndex, remoteActiveCard, localIndexInfo) {
+async function listRemoteSubcardsFiles(remote) {
+  try {
+    const tree = await remote.listTree();
+    return tree.filter((item) => item.path.startsWith('subcards/'));
+  } catch {
+    const out = [];
+    async function walkDir(relDir) {
+      const entries = await remote.listDir(relDir);
+      for (const e of entries) {
+        if (!e || !e.name || e.name.startsWith('.')) continue;
+        const child = `${relDir}/${e.name}`;
+        if (e.type === 'dir') {
+          await walkDir(child);
+        } else if (e.type === 'file') {
+          out.push({ path: child, sha: '' });
+        }
+      }
+    }
+    await walkDir('subcards');
+    return out;
+  }
+}
+
+async function bootstrapFromRemote(ctx, remote, remoteIndexRes, remoteIndex, remoteActiveCard, localIndexInfo, options = {}) {
   const skippedBootstrap = [];
   let bootstrappedFilesCount = 0;
+  const skipSubcardMethods = Boolean(options.skipSubcardMethods);
 
   const indexPrivacyHits = scanPrivacyAndSecrets(remoteIndexRes.content);
   if (indexPrivacyHits.length > 0) {
@@ -1444,7 +1608,7 @@ async function bootstrapFromRemote(ctx, remote, remoteIndexRes, remoteIndex, rem
   const treeEntries = await remote.listTree();
   const candidates = [];
   for (const item of treeEntries) {
-    const check = classifyBootstrapPath(item.path, remoteActiveCard);
+    const check = classifyBootstrapPath(item.path, remoteActiveCard, { skipSubcardMethods });
     if (!check.eligible) continue;
     if (!check.safe) {
       skippedBootstrap.push({ path: item.path, reason: check.reason });
@@ -1515,6 +1679,7 @@ async function handlePullLatest(ctx, args = {}) {
   const now = formatNowLocal();
   const offlineOnly = Boolean(args.offline_only);
   const forceSync = Boolean(args.force);
+  const skipSubcardMethods = Boolean(args.skip_subcard_methods);
   const indexPath = path.join(ctx.vaultRoot, 'hub.index.json');
   let hasLocalIndex = fs.existsSync(indexPath);
   let localIndex = hasLocalIndex ? readJsonFile(indexPath) : null;
@@ -1557,6 +1722,7 @@ async function handlePullLatest(ctx, args = {}) {
     let canShortCircuit = false;
     if (
       !forceSync &&
+      !(syncState.last_synced_skip_subcard_methods && !skipSubcardMethods) &&
       syncState.last_synced_remote_head === remoteHeadSha &&
       syncState.last_synced_repo === repo &&
       syncState.last_synced_branch === branch &&
@@ -1581,8 +1747,7 @@ async function handlePullLatest(ctx, args = {}) {
     }
     if (canShortCircuit) {
       const cachedSchemaStatus =
-        syncState.last_synced_schema_status ||
-        (String(localIndex?.version || '').startsWith('0.0.2') ? 'v0.0.2_compatible' : 'v0.0.1_compatible');
+        syncState.last_synced_schema_status || detectSchemaStatus(localIndex?.version);
       return {
         ok: true,
         short_circuited: true,
@@ -1647,7 +1812,8 @@ async function handlePullLatest(ctx, args = {}) {
           remoteIndexRes,
           remoteIndex,
           remoteActiveCard,
-          { hasLocalIndex, localIndex }
+          { hasLocalIndex, localIndex },
+          { skipSubcardMethods }
         );
         hasLocalIndex = fs.existsSync(indexPath);
         localIndex = hasLocalIndex ? readJsonFile(indexPath) : null;
@@ -1940,6 +2106,171 @@ async function handlePullLatest(ctx, args = {}) {
       }
     }
 
+    // 0.0.3 Cardpack manifest + subcard static/dynamic sync (methods/ NEVER overwrites state/)
+    const pulledSubcardMethods = [];
+    const pulledSubcardState = [];
+    const skippedSubcards = [];
+    let skippedSubcardMethodsCount = 0;
+
+    if (!bootstrapInfo) {
+      const remoteCardpackRes = await remote.readFileText('cardpack.manifest.json');
+      if (remoteCardpackRes.exists && typeof remoteCardpackRes.content === 'string') {
+        const cpPrivacy = scanPrivacyAndSecrets(remoteCardpackRes.content);
+        let cpParsed = null;
+        let cpValid = false;
+        try {
+          cpParsed = JSON.parse(remoteCardpackRes.content);
+          cpValid = Boolean(cpParsed && typeof cpParsed === 'object' && !Array.isArray(cpParsed));
+        } catch {
+          cpValid = false;
+        }
+        if (cpPrivacy.length > 0) {
+          skippedSubcards.push({ path: 'cardpack.manifest.json', reason: `PRIVACY_OR_SECRET_BLOCKED: [${cpPrivacy.join(', ')}]` });
+        } else if (!cpValid) {
+          skippedSubcards.push({ path: 'cardpack.manifest.json', reason: 'INVALID_JSON' });
+        } else {
+          const localCpPath = assertWithinRoot(ctx.vaultRoot, path.join(ctx.vaultRoot, 'cardpack.manifest.json'));
+          const remoteCpSha = sha256Text(remoteCardpackRes.content);
+          const localCpSha = fs.existsSync(localCpPath) ? sha256Text(fs.readFileSync(localCpPath, 'utf8')) : '';
+          const lastCpSha = syncState.files['cardpack.manifest.json']?.last_pulled_sha256 || '';
+          if (!fs.existsSync(localCpPath) || (localCpSha !== remoteCpSha && (!lastCpSha || localCpSha === lastCpSha))) {
+            writeUtf8NoBom(localCpPath, remoteCardpackRes.content);
+            pulledSubcardMethods.push('cardpack.manifest.json');
+            syncState.files['cardpack.manifest.json'] = { ...(syncState.files['cardpack.manifest.json'] || {}), last_pulled_sha256: remoteCpSha };
+            syncStateDirty = true;
+          } else if (localCpSha === remoteCpSha && lastCpSha !== remoteCpSha) {
+            syncState.files['cardpack.manifest.json'] = { ...(syncState.files['cardpack.manifest.json'] || {}), last_pulled_sha256: remoteCpSha };
+            syncStateDirty = true;
+          }
+        }
+      }
+
+      const hasRemoteSubcards = remoteCardpackRes.exists || (await remote.listDir('subcards')).length > 0;
+      if (hasRemoteSubcards) {
+      const subItems = await listRemoteSubcardsFiles(remote);
+      const subConcurrency = remote.isMock ? 1 : (remote.effectiveTransport === 'fetch' || remote.transport === 'fetch') ? 6 : 4;
+      const subOutcomes = await runWithConcurrency(subItems, subConcurrency, async (item) => {
+        let safeRel;
+        try {
+          safeRel = assertSafeRelativePath(item.path);
+        } catch (err) {
+          return { status: 'skipped', relPath: item.path, reason: err.message };
+        }
+        if (safeRel.includes('starter-disc')) {
+          return { status: 'skipped', relPath: safeRel, reason: 'READONLY_STARTER_LOCK' };
+        }
+        const isMethodsPath = /^subcards\/[^/]+\/methods\//.test(safeRel);
+        const isStatePath = /^subcards\/[^/]+\/state\//.test(safeRel);
+        if (skipSubcardMethods && isMethodsPath) {
+          return { status: 'skipped_methods', relPath: safeRel };
+        }
+        const localPath = assertWithinRoot(ctx.vaultRoot, path.join(ctx.vaultRoot, ...safeRel.split('/')));
+        assertNotStarterTarget(ctx.pluginRoot, localPath, remoteActiveCard);
+
+        // Fast blob-sha skip if tree already gave gitBlobSha1 and file exists locally
+        if (item.sha && fs.existsSync(localPath)) {
+          const localText = fs.readFileSync(localPath, 'utf8');
+          if (gitBlobSha1(localText) === item.sha) {
+            const localSha = sha256Text(localText);
+            if (!isStatePath && syncState.files[safeRel]?.last_pulled_sha256 !== localSha) {
+              return { status: 'baseline', relPath: safeRel, sha256: localSha };
+            }
+            return { status: 'unchanged', relPath: safeRel };
+          }
+        }
+
+        const remoteFile = await remote.readFileText(safeRel);
+        if (!remoteFile.exists || typeof remoteFile.content !== 'string') {
+          return { status: 'missing', relPath: safeRel };
+        }
+        const pHits = scanPrivacyAndSecrets(remoteFile.content);
+        if (pHits.length > 0) {
+          return { status: 'skipped', relPath: safeRel, reason: `PRIVACY_OR_SECRET_BLOCKED: detected [${pHits.join(', ')}]` };
+        }
+        if (safeRel.endsWith('.json')) {
+          try {
+            const pj = JSON.parse(remoteFile.content);
+            if (!pj || typeof pj !== 'object' || Array.isArray(pj)) {
+              return { status: 'skipped', relPath: safeRel, reason: 'INVALID_JSON' };
+            }
+          } catch (e) {
+            return { status: 'skipped', relPath: safeRel, reason: `INVALID_JSON: ${e.message}` };
+          }
+        }
+        const remoteSha = sha256Text(remoteFile.content);
+
+        if (isStatePath) {
+          const isReadme = safeRel.toLowerCase().endsWith('/readme.md');
+          if (!fs.existsSync(localPath)) {
+            writeUtf8NoBom(localPath, remoteFile.content);
+            if (sha256Text(fs.readFileSync(localPath, 'utf8')) !== remoteSha) {
+              throw new Error(`SUBCARD_STATE_SHA_MISMATCH: ${safeRel}`);
+            }
+            return { status: 'pulled_state', relPath: safeRel, sha256: remoteSha };
+          }
+          if (isReadme) {
+            return { status: 'unchanged', relPath: safeRel };
+          }
+          const localSha = sha256Text(fs.readFileSync(localPath, 'utf8'));
+          if (localSha !== remoteSha) {
+            const arb = resolveConflict(ctx, {
+              relative_path: safeRel,
+              incoming_content: remoteFile.content,
+              source_label: `remote@${remoteHeadShortSha}`,
+            });
+            return { status: 'state_conflict', relPath: safeRel, conflict: arb };
+          }
+          return { status: 'unchanged', relPath: safeRel };
+        }
+
+        // Static versioned methods/ or subcard.json: never touches state/
+        if (!fs.existsSync(localPath)) {
+          writeUtf8NoBom(localPath, remoteFile.content);
+          if (sha256Text(fs.readFileSync(localPath, 'utf8')) !== remoteSha) {
+            throw new Error(`SUBCARD_METHOD_SHA_MISMATCH: ${safeRel}`);
+          }
+          return { status: 'pulled_method', relPath: safeRel, sha256: remoteSha };
+        }
+        const localSha = sha256Text(fs.readFileSync(localPath, 'utf8'));
+        const lastPulled = syncState.files[safeRel]?.last_pulled_sha256 || '';
+        if (localSha !== remoteSha) {
+          if (!lastPulled || localSha === lastPulled) {
+            writeUtf8NoBom(localPath, remoteFile.content);
+            if (sha256Text(fs.readFileSync(localPath, 'utf8')) !== remoteSha) {
+              throw new Error(`SUBCARD_METHOD_SHA_MISMATCH: ${safeRel}`);
+            }
+            return { status: 'pulled_method', relPath: safeRel, sha256: remoteSha };
+          }
+          return { status: 'dirty_preserved', relPath: safeRel };
+        }
+        if (lastPulled !== remoteSha) {
+          return { status: 'baseline', relPath: safeRel, sha256: remoteSha };
+        }
+        return { status: 'unchanged', relPath: safeRel };
+      });
+
+      for (const o of subOutcomes) {
+        if (!o) continue;
+        if (o.status === 'pulled_method') {
+          pulledSubcardMethods.push(o.relPath);
+          syncState.files[o.relPath] = { ...(syncState.files[o.relPath] || {}), last_pulled_sha256: o.sha256 };
+          syncStateDirty = true;
+        } else if (o.status === 'pulled_state') {
+          pulledSubcardState.push(o.relPath);
+        } else if (o.status === 'baseline') {
+          syncState.files[o.relPath] = { ...(syncState.files[o.relPath] || {}), last_pulled_sha256: o.sha256 };
+          syncStateDirty = true;
+        } else if (o.status === 'state_conflict') {
+          conflictsResolved.push(o.conflict);
+        } else if (o.status === 'skipped') {
+          skippedSubcards.push({ path: o.relPath, reason: o.reason });
+        } else if (o.status === 'skipped_methods') {
+          skippedSubcardMethodsCount += 1;
+        }
+      }
+      }
+    }
+
     // B3: Incremental staging/ sync (append-only for new proposals + privacy/filename check)
     const remoteStagingEntries = await remote.listDir('staging');
     if (remoteStagingEntries.length > 0) {
@@ -1987,15 +2318,14 @@ async function handlePullLatest(ctx, args = {}) {
     }
 
     const stagingCountAfter = countStagingItems(ctx.vaultRoot);
-    const schemaVerStatus = String(remoteIndex.version || '').startsWith('0.0.2')
-      ? 'v0.0.2_compatible'
-      : 'v0.0.1_compatible';
+    const schemaVerStatus = detectSchemaStatus(remoteIndex.version);
     const hasIncompleteOrSkipped =
       Boolean(skippedIndex) ||
       skippedTimeline.length > 0 ||
       Boolean(skippedHandoff) ||
       skippedStaging.length > 0 ||
       skippedModules.length > 0 ||
+      skippedSubcards.length > 0 ||
       (bootstrapInfo?.skipped_bootstrap?.length || 0) > 0;
     if (!hasIncompleteOrSkipped && remoteActiveCard !== 'starter-disc') {
       if (
@@ -2003,13 +2333,15 @@ async function handlePullLatest(ctx, args = {}) {
         syncState.last_synced_repo !== repo ||
         syncState.last_synced_branch !== branch ||
         syncState.last_synced_card !== remoteActiveCard ||
-        syncState.last_synced_schema_status !== schemaVerStatus
+        syncState.last_synced_schema_status !== schemaVerStatus ||
+        Boolean(syncState.last_synced_skip_subcard_methods) !== skipSubcardMethods
       ) {
         syncState.last_synced_remote_head = remoteHeadSha;
         syncState.last_synced_repo = repo;
         syncState.last_synced_branch = branch;
         syncState.last_synced_card = remoteActiveCard;
         syncState.last_synced_schema_status = schemaVerStatus;
+        syncState.last_synced_skip_subcard_methods = skipSubcardMethods;
         syncStateDirty = true;
       }
     } else if (syncState.last_synced_remote_head) {
@@ -2043,6 +2375,10 @@ async function handlePullLatest(ctx, args = {}) {
     if (skippedIndex) pullResult.skipped_index = skippedIndex;
     if (pulledModules.length > 0) pullResult.pulled_modules = pulledModules;
     if (skippedModules.length > 0) pullResult.skipped_modules = skippedModules;
+    if (pulledSubcardMethods.length > 0) pullResult.pulled_subcard_methods = pulledSubcardMethods;
+    if (pulledSubcardState.length > 0) pullResult.pulled_subcard_state = pulledSubcardState;
+    if (skippedSubcards.length > 0) pullResult.skipped_subcards = skippedSubcards;
+    if (skippedSubcardMethodsCount > 0) pullResult.skipped_subcard_methods_count = skippedSubcardMethodsCount;
     if (skippedHandoff) pullResult.skipped_handoff = skippedHandoff;
     if (skippedStaging.length > 0) pullResult.skipped_staging = skippedStaging;
     if (bootstrapInfo) {
@@ -2244,7 +2580,11 @@ async function handleReadActiveCard(ctx, args = {}) {
   const shortSha = computeCardShortSha(cardDir);
 
   if (isModuleRead) {
-    const modRes = resolveCardModulePayload(cardDir, args.module, args.offset || 0, 6000);
+    const cleanModArg = assertSafeRelativePath(String(args.module || '').trim()).replace(/^\/+/, '');
+    const modBaseDir = cleanModArg.startsWith('subcards/') && cardManifest.card_id !== 'starter-disc'
+      ? ctx.vaultRoot
+      : cardDir;
+    const modRes = resolveCardModulePayload(modBaseDir, args.module, args.offset || 0, 6000);
     const out = {
       ok: true,
       mode: 'module',
@@ -2279,7 +2619,7 @@ async function handleReadActiveCard(ctx, args = {}) {
   }
 
   const receipt = `[LZH-hub 已挂盘] 通道=${channel} | 卡=${cardManifest.card_id} | 版本=${cardManifest.version}@${shortSha} | 盒=${loadedBox} | 日记=${timeline.totalActive}/${timeline.latestFile} | 待生效=${stagingCount}`;
-  const cardToc = buildCardToc(cardDir);
+  const cardToc = buildCardToc(cardDir, cardManifest.card_id === 'starter-disc' ? null : ctx.vaultRoot);
 
   const boxesList = Array.isArray(cardManifest.boxes) ? cardManifest.boxes : [];
   const result = {
@@ -2370,6 +2710,70 @@ function handleListCards(ctx) {
     },
     vault_cards: vaultCards,
     templates,
+  };
+}
+
+function handleListSubcards(ctx) {
+  const cpManifest = readCardpackManifest(ctx.vaultRoot);
+  const entries = Array.isArray(cpManifest?.subcards) ? [...cpManifest.subcards] : [];
+  const seen = new Set(entries.map((e) => e.id));
+  const subcardsRoot = path.join(ctx.vaultRoot, 'subcards');
+  if (fs.existsSync(subcardsRoot) && fs.statSync(subcardsRoot).isDirectory()) {
+    for (const dirEntry of fs.readdirSync(subcardsRoot, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (!dirEntry.isDirectory() || dirEntry.name.startsWith('.')) continue;
+      if (!seen.has(dirEntry.name)) {
+        entries.push({ id: dirEntry.name, path: `subcards/${dirEntry.name}` });
+      }
+    }
+  }
+  const subcards = entries.map((e) => {
+    const s = collectSubcardStats(ctx.vaultRoot, e);
+    return {
+      id: s.id,
+      name: s.name,
+      version: s.version,
+      path: s.path,
+      mutability: s.mutability,
+      exists: s.exists,
+      total_bytes: s.total_bytes,
+      total_mb: s.total_mb,
+      size_budget_mb: s.size_budget_mb,
+      within_budget: s.within_budget,
+      methods_files: s.methods.files_count,
+      methods_bytes: s.methods.bytes,
+      skills_count: s.methods.skills_count,
+      state_slots: s.state.slots,
+      state_entries_count: s.state.entries_count,
+      state_bytes: s.state.bytes,
+    };
+  });
+  return {
+    ok: true,
+    player_version: PLAYER_VERSION,
+    has_cardpack_manifest: Boolean(cpManifest),
+    schema_version: cpManifest?.schema_version || null,
+    main_card: cpManifest?.main_card || null,
+    extensible_slots: Boolean(cpManifest?.extensible_slots),
+    subcards_count: subcards.length,
+    subcards,
+  };
+}
+
+function handleInspectSubcard(ctx, args = {}) {
+  const cpManifest = readCardpackManifest(ctx.vaultRoot);
+  const entries = Array.isArray(cpManifest?.subcards) ? cpManifest.subcards : [];
+  const targetId = args.subcard_id
+    ? assertSafeSegment(args.subcard_id, 'subcard_id')
+    : (entries[0]?.id || 'weapons-pack');
+  const matched = entries.find((e) => e.id === targetId) || { id: targetId, path: `subcards/${targetId}` };
+  const stats = collectSubcardStats(ctx.vaultRoot, matched);
+  if (!stats.exists) {
+    throw new Error(`SUBCARD_NOT_FOUND: ${targetId}`);
+  }
+  return {
+    ok: true,
+    player_version: PLAYER_VERSION,
+    ...stats,
   };
 }
 
@@ -3679,7 +4083,7 @@ export function tokenizeBilingual(text) {
   return tokens;
 }
 
-function parseCardSearchUnits(cardDir) {
+function parseCardSearchUnits(cardDir, vaultRoot = null) {
   const partitions = ['profile', 'timeline', 'boxes', 'models', 'evals', 'world', 'dossier'];
   const obsoleteFiles = new Set();
   const tlDir = path.join(cardDir, 'timeline');
@@ -3821,6 +4225,36 @@ function parseCardSearchUnits(cardDir) {
   if (fs.existsSync(path.join(cardDir, 'INDEX.md'))) {
     addUnitsForFile('INDEX.md', 'profile');
   }
+
+  // 0.0.3: Index subcards/*/state/*.md for 10->20->30 live inheritance recall
+  if (vaultRoot) {
+    const subcardsRoot = path.join(vaultRoot, 'subcards');
+    if (fs.existsSync(subcardsRoot) && fs.statSync(subcardsRoot).isDirectory()) {
+      for (const subEntry of fs.readdirSync(subcardsRoot, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        if (!subEntry.isDirectory() || subEntry.name.startsWith('.')) continue;
+        const stateDir = path.join(subcardsRoot, subEntry.name, 'state');
+        if (!fs.existsSync(stateDir) || !fs.statSync(stateDir).isDirectory()) continue;
+        const stateFiles = listSubcardFiles(stateDir, vaultRoot);
+        for (const sf of stateFiles) {
+          if (!sf.rel.endsWith('.md') || sf.rel.toLowerCase().endsWith('/readme.md')) continue;
+          const fullStatePath = path.join(vaultRoot, ...sf.rel.split('/'));
+          const raw = fs.readFileSync(fullStatePath, 'utf8');
+          const lines = raw.split(/\r?\n/);
+          const hm = lines.find((l) => /^#\s+/.test(l));
+          units.push({
+            path: sf.rel,
+            partition: 'subcard_state',
+            heading: hm ? hm.replace(/^#\s+/, '').trim() : path.basename(sf.rel, '.md'),
+            start_line: 1,
+            end_line: lines.length,
+            standing: detectStanding(raw, 'confirmed'),
+            source_ref: extractSourceRef(raw),
+            text: raw,
+          });
+        }
+      }
+    }
+  }
   return units;
 }
 
@@ -3849,7 +4283,7 @@ function handleCardSearch(ctx, args = {}) {
   const excludeSet = new Set(Array.isArray(args.exclude_paths) ? args.exclude_paths : []);
   const topK = Math.min(20, Math.max(1, Number.parseInt(String(args.top_k || 5), 10) || 5));
 
-  let allUnits = parseCardSearchUnits(cardDir);
+  let allUnits = parseCardSearchUnits(cardDir, cardId === 'starter-disc' ? null : ctx.vaultRoot);
   if (excludeSet.size > 0) {
     allUnits = allUnits.filter((u) => !excludeSet.has(u.path));
   }
@@ -4018,15 +4452,36 @@ async function handlePushSync(ctx, args = {}) {
   }
 
   let candidateRelPaths = [];
+  const skipSubcardMethods = Boolean(args.skip_subcard_methods);
   if (Array.isArray(args.files) && args.files.length > 0) {
     candidateRelPaths = args.files.map((f) => {
       const safe = assertSafeRelativePath(String(f));
-      if (safe.startsWith(`cards/${cardId}/`) || safe === 'hub.index.json') return safe;
+      if (
+        safe.startsWith(`cards/${cardId}/`) ||
+        safe === 'hub.index.json' ||
+        safe === 'cardpack.manifest.json' ||
+        safe.startsWith('subcards/')
+      ) {
+        return safe;
+      }
       return `cards/${cardId}/${safe}`;
     });
   } else {
     const allCardFiles = walkLocalPosixFiles(cardDir).map((item) => `cards/${cardId}/${item.path}`);
-    candidateRelPaths = allCardFiles;
+    candidateRelPaths = [...allCardFiles];
+    if (fs.existsSync(path.join(ctx.vaultRoot, 'hub.index.json'))) {
+      candidateRelPaths.push('hub.index.json');
+    }
+    if (fs.existsSync(path.join(ctx.vaultRoot, 'cardpack.manifest.json'))) {
+      candidateRelPaths.push('cardpack.manifest.json');
+    }
+    const subcardsRoot = path.join(ctx.vaultRoot, 'subcards');
+    if (fs.existsSync(subcardsRoot)) {
+      const subFiles = walkLocalPosixFiles(subcardsRoot)
+        .map((item) => `subcards/${item.path}`)
+        .filter((rel) => !(skipSubcardMethods && /^subcards\/[^/]+\/methods\//.test(rel)));
+      candidateRelPaths.push(...subFiles);
+    }
   }
 
   if (candidateRelPaths.length === 0) {
@@ -4350,8 +4805,12 @@ function handleCardManage(ctx, args = {}) {
       return handleCreateCard(ctx, args);
     case 'migrate':
       return handleMigrateFromStarter(ctx, args);
+    case 'list_subcards':
+      return handleListSubcards(ctx);
+    case 'inspect_subcard':
+      return handleInspectSubcard(ctx, args);
     default:
-      throw new Error(`INVALID_MANAGE_ACTION: "${action}" must be list|switch|create|migrate`);
+      throw new Error(`INVALID_MANAGE_ACTION: "${action}" must be list|switch|create|migrate|list_subcards|inspect_subcard`);
   }
 }
 
@@ -4404,13 +4863,13 @@ export const TOOLS = [
   {
     name: 'card_search',
     description:
-      'Zero-dependency bilingual (EN + CN 2-gram) BM25 search across all 7 card partitions (profile/timeline/boxes/models/evals/world/dossier). Filters superseded/withdrawn entries by default unless include_superseded=true. Returns <=4,000B.',
+      'Zero-dependency bilingual (EN + CN 2-gram) BM25 search across all 7 card partitions (profile/timeline/boxes/models/evals/world/dossier) plus subcards/*/state/*.md. Filters superseded/withdrawn entries by default unless include_superseded=true. Returns <=4,000B.',
     inputSchema: {
       type: 'object',
       properties: {
         query: { type: 'string', description: 'Search query in Chinese and/or English.' },
         card_id: { type: 'string' },
-        partition: { type: 'string', enum: ['profile', 'timeline', 'boxes', 'models', 'evals', 'world', 'dossier'] },
+        partition: { type: 'string', enum: ['profile', 'timeline', 'boxes', 'models', 'evals', 'world', 'dossier', 'subcard_state'] },
         top_k: { type: 'number', description: 'Number of hits (default 5, max 20).' },
         include_superseded: { type: 'boolean', description: 'Include superseded/withdrawn history entries (default false).' },
       },
@@ -4420,12 +4879,13 @@ export const TOOLS = [
   {
     name: 'card_manage',
     description:
-      '4-in-1 card lifecycle tool: list cards, switch active card, create a new editable card (default activate=false; NEVER skip blind-test & standalone "好"), or migrate from readonly starter-disc.',
+      '6-in-1 card & cardpack lifecycle tool: list cards, switch active card, create editable card, migrate from starter-disc, or list_subcards / inspect_subcard in cardpack.',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['list', 'switch', 'create', 'migrate'] },
+        action: { type: 'string', enum: ['list', 'switch', 'create', 'migrate', 'list_subcards', 'inspect_subcard'] },
         card_id: { type: 'string' },
+        subcard_id: { type: 'string', description: 'Optional subcard ID for inspect_subcard (defaults to weapons-pack).' },
         new_card_id: { type: 'string' },
         display_name: { type: 'string' },
         owner: { type: 'string' },
@@ -4481,6 +4941,7 @@ export const TOOLS = [
         card_id: { type: 'string' },
         force: { type: 'boolean', description: 'Bypass same-HEAD short-circuit cache on pull.' },
         offline_only: { type: 'boolean' },
+        skip_subcard_methods: { type: 'boolean', description: 'Skip syncing subcards/*/methods/** for low-bandwidth/mobile sync (only syncs main card + state/).' },
         incoming_conflict: {
           type: 'object',
           properties: {

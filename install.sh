@@ -1,5 +1,5 @@
 #!/bin/sh
-# LZH-hub 0.0.2 POSIX /bin/sh Installer (HarmonyOS PC toybox sh / macOS / Linux)
+# LZH-hub 0.0.3 POSIX /bin/sh Installer (HarmonyOS toybox sh / macOS zsh / Android DSH Go & Termux / Linux)
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -10,12 +10,14 @@ find_node() {
     return 0
   fi
   for p in \
+    "${PREFIX:-}/bin/node" \
+    "/data/data/com.termux/files/usr/bin/node" \
     "/data/storage/el1/bundle/libs/arm64/node/bin/node" \
-    "/usr/local/bin/node" \
     "/opt/homebrew/bin/node" \
+    "/usr/local/bin/node" \
     "/usr/bin/node"
   do
-    if [ -x "$p" ]; then
+    if [ -n "$p" ] && [ -x "$p" ]; then
       printf '%s\n' "$p"
       return 0
     fi
@@ -25,7 +27,7 @@ find_node() {
 
 NODE_BIN=$(find_node || true)
 if [ -z "$NODE_BIN" ]; then
-  echo "ERROR: Node.js >= 22 not found (checked PATH and HarmonyOS default node path)." >&2
+  echo "ERROR: Node.js >= 22 not found (checked PATH, Termux/DSH Go, HarmonyOS, macOS/Linux paths)." >&2
   exit 1
 fi
 

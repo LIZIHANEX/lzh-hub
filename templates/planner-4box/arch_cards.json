@@ -1,8 +1,8 @@
 {
-  "schema_version": "lzh-boxes/0.0.2",
+  "schema_version": "lzh-boxes/0.0.3",
   "pack_name": "策划位四盒通用模板（planner-4box）",
-  "version": "0.0.2",
-  "min_player_version": "0.0.2",
+  "version": "0.0.3",
+  "min_player_version": "0.0.3",
   "base_checks": [
     "三查：偏移、遗漏、稀释",
     "两源核验：本地磁盘/档案 + 一手官方文档或实测",
@@ -12,29 +12,80 @@
   "boxes": {
     "order": {
       "title": "出令盒（起草给执行位的任务书）",
-      "triggers": ["出令", "发令", "发车", "续跑", "写令", "任务书"],
-      "stages": ["判定", "探测", "备料", "扫雷", "研究", "草案", "终检", "交叉印证"],
+      "triggers": [
+        "出令",
+        "发令",
+        "发车",
+        "续跑",
+        "写令",
+        "任务书"
+      ],
+      "stages": [
+        "判定",
+        "探测",
+        "备料",
+        "扫雷",
+        "研究",
+        "草案",
+        "终检",
+        "交叉印证"
+      ],
       "card": "boxes/order.md",
-      "l2_cards": ["boxes/order_stations.md"]
+      "l2_cards": [
+        "boxes/order_stations.md"
+      ]
     },
     "verify": {
       "title": "验收盒（战报、压缩包、截图与报错验收）",
-      "triggers": ["执行位回来了", "战报", "截图", "报错", "验收", "对不对"],
-      "stages": ["先验包", "列目录", "整读账本", "读战报", "核不一致栏"],
+      "triggers": [
+        "执行位回来了",
+        "战报",
+        "截图",
+        "报错",
+        "验收",
+        "对不对"
+      ],
+      "stages": [
+        "先验包",
+        "列目录",
+        "整读账本",
+        "读战报",
+        "核不一致栏"
+      ],
       "card": "boxes/verify.md",
-      "l2_cards": ["boxes/verify_checklist.md"]
+      "l2_cards": [
+        "boxes/verify_checklist.md"
+      ]
     },
     "research": {
       "title": "研究盒（查事实、找依据、可行性与改稿）",
-      "triggers": ["查事实", "找依据", "研究", "可行性", "真的假的", "改稿"],
-      "stages": ["两源齐查", "一手核源", "差距与选项"],
+      "triggers": [
+        "查事实",
+        "找依据",
+        "研究",
+        "可行性",
+        "真的假的",
+        "改稿"
+      ],
+      "stages": [
+        "两源齐查",
+        "一手核源",
+        "差距与选项"
+      ],
       "card": "boxes/research.md",
       "l2_cards": []
     },
     "output": {
       "title": "出口盒（常规对话与回复总闸）",
-      "triggers": ["默认出口", "其他一切回复"],
-      "stages": ["结论先行", "去套话", "必要风险与选项"],
+      "triggers": [
+        "默认出口",
+        "其他一切回复"
+      ],
+      "stages": [
+        "结论先行",
+        "去套话",
+        "必要风险与选项"
+      ],
       "card": "boxes/output.md",
       "l2_cards": []
     }

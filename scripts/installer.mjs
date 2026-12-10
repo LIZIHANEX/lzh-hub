@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * LZH-hub 0.0.2 Cross-Platform Zero-Friction Installer / Uninstaller / Status Probe.
- * Zero third-party dependencies | Node ESM (>=22) | Windows / HarmonyOS / macOS / Linux.
- * Never kills or restarts running host clients; never overwrites existing mount.json or user vault.
+ * LZH-hub 0.0.3 Cross-Platform Zero-Friction Installer / Uninstaller / Status Probe.
+ * Zero third-party dependencies | Node ESM (>=22) | Windows / macOS / Linux / HarmonyOS / Android (DSH Go & Termux).
+ * Never kills or restarts running host clients; never overwrites existing mount.json, user vault, or subcard state/.
  */
 
 import fs from 'node:fs';
@@ -10,14 +10,17 @@ import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { restoreHostPrompt } from '../mcp/restore_host_prompt.mjs';
+import { scanPrivacyAndSecrets } from '../mcp/lzh-hub-mcp.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PLAYER_ROOT = path.resolve(__dirname, '..');
-const PLAYER_VERSION = '0.0.2';
+const PLAYER_VERSION = '0.0.3';
 
 const HARMONY_DEFAULT_NODE = '/data/storage/el1/bundle/libs/arm64/node/bin/node';
 const HARMONY_DEFAULT_HOME = '/storage/Users/currentUser';
+const TERMUX_DEFAULT_HOME = '/data/data/com.termux/files/home';
+const TERMUX_DEFAULT_NODE = '/data/data/com.termux/files/usr/bin/node';
 
 function writeUtf8NoBom(filePath, content) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -60,12 +63,17 @@ function resolveHomeDir(homeOverride, platformMode) {
     return assertSafePathInput(homeOverride, 'home');
   }
   const osHome = os.homedir();
-  if (process.platform !== 'win32') {
+  if (platformMode === 'android') {
+    if (osHome && fs.existsSync(osHome)) return osHome;
+    if (fs.existsSync(TERMUX_DEFAULT_HOME)) return TERMUX_DEFAULT_HOME;
+  }
+  if (process.platform !== 'win32' && platformMode !== 'darwin' && platformMode !== 'android') {
     const hasHostInOsHome =
       fs.existsSync(path.join(osHome, '.workbuddy')) ||
       fs.existsSync(path.join(osHome, '.gemini')) ||
       fs.existsSync(path.join(osHome, '.codex')) ||
-      fs.existsSync(path.join(osHome, '.claude'));
+      fs.existsSync(path.join(osHome, '.claude')) ||
+      fs.existsSync(path.join(osHome, '.cursor'));
     if ((platformMode === 'harmonyos' || !hasHostInOsHome) && fs.existsSync(HARMONY_DEFAULT_HOME)) {
       return HARMONY_DEFAULT_HOME;
     }
@@ -74,13 +82,31 @@ function resolveHomeDir(homeOverride, platformMode) {
 }
 
 function detectPlatformMode(platformArg, homeDir) {
-  if (platformArg) return String(platformArg).trim().toLowerCase();
+  if (platformArg) {
+    const p = String(platformArg).trim().toLowerCase();
+    if (p === 'macos') return 'darwin';
+    if (p === 'dsh-go' || p === 'termux') return 'android';
+    return p;
+  }
+  const normHome = String(homeDir || '').replace(/\\/g, '/');
   if (
     process.platform === 'openharmony' ||
-    String(homeDir).replace(/\\/g, '/').startsWith('/storage/Users') ||
+    normHome.startsWith('/storage/Users') ||
     fs.existsSync(HARMONY_DEFAULT_NODE)
   ) {
     return 'harmonyos';
+  }
+  if (
+    process.platform === 'android' ||
+    Boolean(process.env.TERMUX_VERSION) ||
+    Boolean(process.env.DSH_GO) ||
+    normHome.includes('/com.termux/') ||
+    fs.existsSync(TERMUX_DEFAULT_HOME)
+  ) {
+    return 'android';
+  }
+  if (process.platform === 'darwin') {
+    return 'darwin';
   }
   return process.platform;
 }
@@ -93,6 +119,10 @@ function resolveNodeExecutable(nodePathArg, platformMode) {
     if (fs.existsSync(HARMONY_DEFAULT_NODE)) return HARMONY_DEFAULT_NODE;
     if (process.platform !== 'win32' && process.execPath) return process.execPath;
     return HARMONY_DEFAULT_NODE;
+  }
+  if (platformMode === 'android') {
+    if (process.execPath && fs.existsSync(process.execPath)) return process.execPath;
+    if (fs.existsSync(TERMUX_DEFAULT_NODE)) return TERMUX_DEFAULT_NODE;
   }
   return process.execPath || 'node';
 }
@@ -136,6 +166,29 @@ function getHostDefinitions(homeDir) {
       id: 'gemini',
       detect: () => fs.existsSync(path.join(homeDir, '.gemini', 'skills')),
       targetDir: path.join(homeDir, '.gemini', 'skills', 'lzh-hub'),
+      mode: 'skill-only',
+    },
+    cursor: {
+      id: 'cursor',
+      detect: () => fs.existsSync(path.join(homeDir, '.cursor')),
+      targetDir: path.join(homeDir, '.cursor', 'skills', 'lzh-hub'),
+      mode: 'skill-only',
+    },
+    'dsh-go': {
+      id: 'dsh-go',
+      detect: () =>
+        fs.existsSync(path.join(homeDir, '.dsh-go')) ||
+        Boolean(process.env.DSH_GO),
+      targetDir: path.join(homeDir, '.dsh-go', 'skills', 'lzh-hub'),
+      mode: 'skill-only',
+    },
+    termux: {
+      id: 'termux',
+      detect: () =>
+        fs.existsSync(path.join(homeDir, '.termux')) ||
+        fs.existsSync(TERMUX_DEFAULT_HOME) ||
+        Boolean(process.env.TERMUX_VERSION),
+      targetDir: path.join(homeDir, '.termux', 'skills', 'lzh-hub'),
       mode: 'skill-only',
     },
   };
@@ -230,6 +283,169 @@ function removeWorkbuddyMcpEntry(mcpJsonPath) {
   return { updated: true, backupPath };
 }
 
+function resolveSubcardVaultRoot(options, sharedMountPath, defaultVaultPath) {
+  if (options.vault) return assertSafePathInput(options.vault, 'vault');
+  if (fs.existsSync(sharedMountPath)) {
+    try {
+      const m = JSON.parse(stripBom(fs.readFileSync(sharedMountPath, 'utf8')));
+      if (m && typeof m.local_vault_path === 'string' && m.local_vault_path.trim()) {
+        return assertSafePathInput(m.local_vault_path, 'mount_local_vault');
+      }
+    } catch {
+      // Fallback to defaultVaultPath
+    }
+  }
+  return defaultVaultPath;
+}
+
+function collectSafeSkillPackages(skillsRoot) {
+  const packages = [];
+  if (!fs.existsSync(skillsRoot) || !fs.statSync(skillsRoot).isDirectory()) return packages;
+  for (const entry of fs.readdirSync(skillsRoot, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    if (!entry.isDirectory() || entry.isSymbolicLink() || entry.name.startsWith('.')) continue;
+    const subDir = path.join(skillsRoot, entry.name);
+    const directSkill = path.join(subDir, 'SKILL.md');
+    if (fs.existsSync(directSkill)) {
+      packages.push({ id: entry.name, srcDir: subDir });
+      continue;
+    }
+    const nestedSkillsDir = path.join(subDir, 'skills');
+    if (fs.existsSync(nestedSkillsDir) && fs.statSync(nestedSkillsDir).isDirectory()) {
+      for (const nEntry of fs.readdirSync(nestedSkillsDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        if (!nEntry.isDirectory() || nEntry.isSymbolicLink() || nEntry.name.startsWith('.')) continue;
+        const nDir = path.join(nestedSkillsDir, nEntry.name);
+        if (fs.existsSync(path.join(nDir, 'SKILL.md'))) {
+          packages.push({ id: nEntry.name, srcDir: nDir });
+        }
+      }
+    }
+  }
+  return packages;
+}
+
+function auditSkillPackageSafe(srcDir, pkgId) {
+  const blockedExts = new Set(['.exe', '.dll', '.so', '.dylib', '.bin', '.png', '.jpg', '.jpeg', '.webp']);
+  const files = [];
+  (function walk(cur) {
+    for (const entry of fs.readdirSync(cur, { withFileTypes: true })) {
+      if (entry.isSymbolicLink()) {
+        throw new Error(`SUBCARD_SYMLINK_BLOCKED: ${pkgId}/${entry.name}`);
+      }
+      if (entry.name === '__pycache__' || entry.name === '.git' || /\.bak/i.test(entry.name)) continue;
+      const full = path.join(cur, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile()) {
+        const ext = path.extname(entry.name).toLowerCase();
+        if (blockedExts.has(ext)) {
+          throw new Error(`SUBCARD_DISALLOWED_FILE: ${pkgId}/${entry.name}`);
+        }
+        const txt = fs.readFileSync(full, 'utf8');
+        const hits = scanPrivacyAndSecrets(txt);
+        if (hits.length > 0) {
+          throw new Error(`SUBCARD_PRIVACY_BLOCKED: ${pkgId}/${entry.name} [${hits.join(', ')}]`);
+        }
+        files.push(full);
+      }
+    }
+  })(srcDir);
+  return files.length;
+}
+
+function installSubcardSkills({ homeDir, lzhRoot, vaultRoot, selectedHosts }) {
+  const manifestPath = path.join(vaultRoot, 'cardpack.manifest.json');
+  if (!fs.existsSync(manifestPath)) {
+    return { installed: false, reason: 'cardpack_manifest_not_found', vault_root: vaultRoot, packages_installed: 0, targets: [] };
+  }
+  const cpManifest = JSON.parse(stripBom(fs.readFileSync(manifestPath, 'utf8')));
+  const subEntries = Array.isArray(cpManifest?.subcards) ? cpManifest.subcards : [];
+  const receiptPath = path.join(lzhRoot, 'subcards-installed.json');
+  let prevReceipt = { installed_targets: [] };
+  if (fs.existsSync(receiptPath)) {
+    try {
+      prevReceipt = JSON.parse(stripBom(fs.readFileSync(receiptPath, 'utf8')));
+    } catch {
+      prevReceipt = { installed_targets: [] };
+    }
+  }
+  const trackedSet = new Set(Array.isArray(prevReceipt.installed_targets) ? prevReceipt.installed_targets : []);
+
+  const allPackages = [];
+  for (const sub of subEntries) {
+    if (!sub?.path || sub.path.includes('..')) continue;
+    const subDir = path.resolve(vaultRoot, sub.path);
+    const skillsRoot = path.join(subDir, 'methods', 'skills');
+    const pkgs = collectSafeSkillPackages(skillsRoot);
+    for (const pkg of pkgs) {
+      auditSkillPackageSafe(pkg.srcDir, pkg.id);
+      allPackages.push(pkg);
+    }
+  }
+
+  const targets = [];
+  for (const host of selectedHosts) {
+    const skillsParent =
+      host.mode === 'full-plugin'
+        ? path.join(homeDir, '.gemini', 'skills')
+        : path.dirname(host.targetDir);
+    fs.mkdirSync(skillsParent, { recursive: true });
+    for (const pkg of allPackages) {
+      if (pkg.id === 'state') continue; // Never overwrite any state/ folder
+      const dstDir = path.join(skillsParent, pkg.id);
+      const existedBefore = fs.existsSync(dstDir);
+      if (existedBefore && !trackedSet.has(dstDir)) {
+        // Preserve pre-existing host skill untouched
+        continue;
+      }
+      if (existedBefore) {
+        fs.rmSync(dstDir, { recursive: true, force: true });
+      }
+      copyDirRecursive(pkg.srcDir, dstDir, { skipFiles: new Set(['__pycache__', '.git']) });
+      trackedSet.add(dstDir);
+      targets.push({ host: host.id, skill: pkg.id, path: dstDir });
+    }
+  }
+
+  writeUtf8NoBom(
+    receiptPath,
+    JSON.stringify({ version: PLAYER_VERSION, installed_at: new Date().toISOString(), installed_targets: [...trackedSet] }, null, 2) + '\n'
+  );
+  return {
+    installed: true,
+    vault_root: vaultRoot,
+    packages_audited: allPackages.length,
+    targets_written: targets.length,
+    receipt_path: receiptPath,
+    targets,
+  };
+}
+
+function uninstallSubcardSkills(lzhRoot) {
+  const receiptPath = path.join(lzhRoot, 'subcards-installed.json');
+  if (!fs.existsSync(receiptPath)) {
+    return { removed: 0, receipt_removed: false };
+  }
+  let doc = { installed_targets: [] };
+  try {
+    doc = JSON.parse(stripBom(fs.readFileSync(receiptPath, 'utf8')));
+  } catch {
+    doc = { installed_targets: [] };
+  }
+  let removed = 0;
+  for (const dirPath of Array.isArray(doc.installed_targets) ? doc.installed_targets : []) {
+    if (typeof dirPath !== 'string' || !dirPath || dirPath.includes('..')) continue;
+    // Safety guard: never delete anything named state or vault
+    const norm = dirPath.replace(/\\/g, '/');
+    if (norm.endsWith('/state') || norm.includes('/vault/')) continue;
+    if (fs.existsSync(dirPath)) {
+      fs.rmSync(dirPath, { recursive: true, force: true });
+      removed += 1;
+    }
+  }
+  fs.unlinkSync(receiptPath);
+  return { removed, receipt_removed: true };
+}
+
 export function runInstall(options = {}) {
   const platformMode = detectPlatformMode(options.platform, options.home || '');
   const homeDir = resolveHomeDir(options.home, platformMode);
@@ -307,6 +523,17 @@ export function runInstall(options = {}) {
     }
   }
 
+  let subcardsResult = null;
+  if (options.installSubcards) {
+    const subVaultRoot = resolveSubcardVaultRoot(options, sharedMountPath, defaultVaultPath);
+    subcardsResult = installSubcardSkills({
+      homeDir,
+      lzhRoot,
+      vaultRoot: subVaultRoot,
+      selectedHosts: selected,
+    });
+  }
+
   return {
     ok: true,
     action: 'install',
@@ -319,6 +546,7 @@ export function runInstall(options = {}) {
     mount_created: mountCreated,
     mount_preserved: !mountCreated,
     deployed_hosts: deployedHosts,
+    subcards_installed: subcardsResult,
   };
 }
 
@@ -388,6 +616,8 @@ export function runUninstall(options = {}) {
     }
   }
 
+  const subcardsRollback = uninstallSubcardSkills(lzhRoot);
+
   return {
     ok: true,
     action: 'uninstall',
@@ -397,6 +627,7 @@ export function runUninstall(options = {}) {
     vault_preserved: true,
     mount_preserved: fs.existsSync(sharedMountPath),
     removed_hosts: removedHosts,
+    subcards_rollback: subcardsRollback,
     prompt_restored: promptRestored,
   };
 }
@@ -484,6 +715,7 @@ function main() {
     nodePath: typeof args['node-path'] === 'string' ? args['node-path'] : undefined,
     platform: typeof args.platform === 'string' ? args.platform : undefined,
     restorePrompts: Boolean(args['restore-prompts']),
+    installSubcards: Boolean(args['install-subcards']),
   };
 
   let res;
