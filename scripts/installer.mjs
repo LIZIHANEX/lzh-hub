@@ -216,12 +216,12 @@ function stripBom(s) {
 
 function deployPluginToAntigravity(targetDir) {
   fs.mkdirSync(targetDir, { recursive: true });
-  const rootFiles = ['plugin.json', 'mcp_config.json', 'README.md', 'LICENSE', 'install.ps1', 'uninstall.ps1', 'install.sh', 'uninstall.sh'];
+  const rootFiles = ['plugin.json', 'mcp_config.json', 'hooks.json', 'README.md', 'LICENSE', 'install.ps1', 'uninstall.ps1', 'install.sh', 'uninstall.sh'];
   for (const rf of rootFiles) {
     const sp = path.join(PLAYER_ROOT, rf);
     if (fs.existsSync(sp)) fs.copyFileSync(sp, path.join(targetDir, rf));
   }
-  for (const sub of ['skills', 'mcp', 'defaults', 'templates', 'scripts', 'docs']) {
+  for (const sub of ['skills', 'mcp', 'defaults', 'templates', 'scripts', 'docs', 'ui']) {
     const sp = path.join(PLAYER_ROOT, sub);
     const dp = path.join(targetDir, sub);
     if (fs.existsSync(dp)) fs.rmSync(dp, { recursive: true, force: true });

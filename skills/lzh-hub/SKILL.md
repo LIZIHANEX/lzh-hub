@@ -31,7 +31,7 @@ description: "【技能｜个人卡】触发：用户输入 /lzh-hub、要求挂
    `[LZH-hub 已挂盘] 通道=<local|hybrid@<sha>|hybrid-legacy@<sha>|github@<sha>|local-fallback@YYYY-MM-DD> | 卡=<card_id> | 版本=<ver>@<short_sha> | 盒=<box或待判> | 日记=<n/最新> | 待生效=<k>`
 
 ## 四、7 个甜点工具 ＋ 2 个本地脚本
-- **7 MCP 工具**（兼容旧 11 名静默别名）：`card_read`（热载+按需模块含 `subcards/`，附 MCP App `ui://lzh-hub/welcome.html`）、`card_search`（7 分区+副卡 `state/` BM25）、`card_manage`（`list/switch/create/migrate/list_subcards/inspect_subcard` ＋ 提示词协同 `prompt_onboarding_status/prompt_preview_diff/prompt_apply/prompt_rollback/prompt_snooze/prompt_evolution_check`）、`card_log`、`card_sync`、`card_distill`、`card_exam`。
+- **7 MCP 工具**（兼容旧 11 名静默别名）：`card_read`（热载+按需模块含 `subcards/`）、`card_search`（7 分区+副卡 `state/` BM25）、`card_manage`（`list/switch/create/migrate/list_subcards/inspect_subcard/doctor` ＋ `ui://lzh-hub/welcome.html` ＋ 提示词协同 `prompt_*`）、`card_log`（`timeline/handoff/module/subcard_state`）、`card_sync`、`card_distill`、`card_exam`。
 - **2 本地脚本 ＋ 开箱 Hook**：`ingest_materials.mjs`（四级脱敏+标题树切片）、`restore_host_prompt.mjs`（原路径 `.lzh-bak_*` ＋ `~/.lzh-hub/prompt-backups/` 双冷备一键回滚）、`session-start-hook.mjs`（0 定时首次开箱/4 锁轻提醒）。
 
 | 场景 | 按需读取路径 |

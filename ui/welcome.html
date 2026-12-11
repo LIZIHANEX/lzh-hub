@@ -6,57 +6,93 @@
   <title>LZH-hub 0.0.3 · 开箱引导与提示词协同</title>
   <style>
     :root {
-      --bg: var(--vscode-editor-background, #0f1115);
-      --surface: var(--vscode-sideBar-background, #171a21);
-      --border: var(--vscode-panel-border, rgba(148, 163, 184, 0.22));
-      --fg: var(--vscode-editor-foreground, #e5e7eb);
-      --muted: var(--vscode-descriptionForeground, #9ca3af);
-      --accent: var(--vscode-button-background, #3b82f6);
-      --accent-fg: var(--vscode-button-foreground, #ffffff);
-      --ok: #10b981;
-      --warn: #f59e0b;
+      color-scheme: dark light;
+      --bg: var(--color-background-primary, #0f1115);
+      --surface: var(--color-background-secondary, #171a21);
+      --surface-alt: var(--color-background-tertiary, #1f2430);
+      --border: var(--color-border-primary, rgba(148, 163, 184, 0.24));
+      --fg: var(--color-text-primary, #e5e7eb);
+      --muted: var(--color-text-secondary, #9ca3af);
+      --accent: var(--color-background-info, #2563eb);
+      --accent-fg: var(--color-text-inverse, #ffffff);
+      --ring: var(--color-ring-primary, #60a5fa);
+      --ok: var(--color-text-success, #10b981);
+      --warn: var(--color-text-warning, #f59e0b);
+      --danger: var(--color-text-danger, #ef4444);
       --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --sans: var(--font-sans, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif);
     }
     @media (prefers-color-scheme: light) {
-      :root {
-        --bg: var(--vscode-editor-background, #f8fafc);
-        --surface: var(--vscode-sideBar-background, #ffffff);
-        --border: var(--vscode-panel-border, rgba(15, 23, 42, 0.12));
-        --fg: var(--vscode-editor-foreground, #0f172a);
-        --muted: var(--vscode-descriptionForeground, #475569);
-        --accent: var(--vscode-button-background, #2563eb);
-        --accent-fg: var(--vscode-button-foreground, #ffffff);
+      :root:not([data-theme="dark"]) {
+        --bg: var(--color-background-primary, #f8fafc);
+        --surface: var(--color-background-secondary, #ffffff);
+        --surface-alt: var(--color-background-tertiary, #f1f5f9);
+        --border: var(--color-border-primary, rgba(15, 23, 42, 0.14));
+        --fg: var(--color-text-primary, #0f172a);
+        --muted: var(--color-text-secondary, #475569);
+        --accent: var(--color-background-info, #2563eb);
+        --accent-fg: var(--color-text-inverse, #ffffff);
+        --ok: var(--color-text-success, #059669);
+        --warn: var(--color-text-warning, #d97706);
+        --danger: var(--color-text-danger, #dc2626);
       }
+    }
+    :root[data-theme="light"] {
+      --bg: var(--color-background-primary, #f8fafc);
+      --surface: var(--color-background-secondary, #ffffff);
+      --surface-alt: var(--color-background-tertiary, #f1f5f9);
+      --border: var(--color-border-primary, rgba(15, 23, 42, 0.14));
+      --fg: var(--color-text-primary, #0f172a);
+      --muted: var(--color-text-secondary, #475569);
+      --accent: var(--color-background-info, #2563eb);
+      --accent-fg: var(--color-text-inverse, #ffffff);
+      --ok: var(--color-text-success, #059669);
+      --warn: var(--color-text-warning, #d97706);
+      --danger: var(--color-text-danger, #dc2626);
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      padding: 20px;
+      padding: 16px;
       font-family: var(--sans);
       background: var(--bg);
       color: var(--fg);
       line-height: 1.55;
     }
-    .wrap { max-width: 820px; margin: 0 auto; display: grid; gap: 16px; }
+    .wrap { max-width: 860px; margin: 0 auto; display: grid; gap: 14px; }
     .card {
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 16px 18px;
+      padding: 15px 17px;
     }
-    .header { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; }
-    h1 { font-size: 18px; margin: 0; font-weight: 600; letter-spacing: -0.01em; }
+    .header { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+    h1 { font-size: 17px; margin: 0; font-weight: 600; letter-spacing: -0.01em; }
+    h2 { font-size: 14px; margin: 0 0 8px; font-weight: 600; }
+    p, li { font-size: 13px; color: var(--muted); margin: 4px 0; }
+    .badges { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
     .badge {
       font-size: 12px;
       font-family: var(--mono);
       padding: 2px 8px;
       border-radius: 999px;
       border: 1px solid var(--border);
+      background: var(--surface-alt);
       color: var(--muted);
     }
-    h2 { font-size: 14px; margin: 0 0 8px; font-weight: 600; }
-    p, li { font-size: 13px; color: var(--muted); margin: 4px 0; }
+    .badge.ok { color: var(--ok); }
+    .badge.warn { color: var(--warn); }
+    .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; }
+    label { font-size: 12px; color: var(--muted); }
+    select {
+      font-family: var(--sans);
+      font-size: 13px;
+      padding: 5px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--fg);
+    }
     code, pre { font-family: var(--mono); font-size: 12px; }
     pre {
       background: var(--bg);
@@ -64,32 +100,73 @@
       border-radius: 8px;
       padding: 12px;
       overflow-x: auto;
-      max-height: 220px;
+      max-height: 260px;
       margin: 8px 0 0;
       color: var(--fg);
+      white-space: pre-wrap;
+      word-break: break-word;
     }
+    .diff-line-add { color: var(--ok); display: block; }
+    .diff-line-del { color: var(--danger); display: block; }
+    .diff-line-ctx { color: var(--muted); display: block; }
+    .meta-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 8px;
+      margin-top: 8px;
+    }
+    .meta-item {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 12px;
+    }
+    .meta-label { color: var(--muted); display: block; margin-bottom: 2px; }
+    .meta-val { color: var(--fg); font-family: var(--mono); word-break: break-all; }
     .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
     button {
       font-family: var(--sans);
       font-size: 13px;
-      padding: 7px 14px;
+      padding: 7px 13px;
       border-radius: 7px;
       border: 1px solid var(--border);
-      background: transparent;
+      background: var(--surface-alt);
       color: var(--fg);
       cursor: pointer;
-      transition: opacity 0.15s ease;
+      transition: opacity 0.15s ease, border-color 0.15s ease;
+    }
+    button:focus-visible, select:focus-visible {
+      outline: 2px solid var(--ring);
+      outline-offset: 2px;
     }
     button.primary {
       background: var(--accent);
       color: var(--accent-fg);
       border-color: transparent;
     }
-    button:hover { opacity: 0.88; }
-    @media (prefers-reduced-motion: reduce) {
-      * { transition: none !important; animation: none !important; }
+    button.danger {
+      border-color: var(--danger);
+      color: var(--danger);
+      background: transparent;
     }
+    button:hover { opacity: 0.9; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
     .status { font-size: 12px; font-family: var(--mono); margin-top: 10px; color: var(--ok); }
+    .status.error { color: var(--danger); }
+    .confirm-box {
+      margin-top: 12px;
+      padding: 12px;
+      border-radius: 8px;
+      border: 1px solid var(--warn);
+      background: var(--surface-alt);
+      display: none;
+    }
+    .confirm-box.open { display: block; }
+    .hidden { display: none; }
+    @media (prefers-reduced-motion: reduce) {
+      *, button { transition: none; animation: none; }
+    }
   </style>
 </head>
 <body>
@@ -97,53 +174,428 @@
     <section class="card">
       <div class="header">
         <h1>LZH-hub 随身卡包 · 开箱与系统提示词协同</h1>
-        <span class="badge">v0.0.3 · 双 7 甜点 · 零定时器</span>
+        <div class="badges">
+          <span id="connBadge" class="badge">v0.0.3 · SEP-1865 握手中</span>
+          <span class="badge">双 7 甜点 · 零定时器</span>
+        </div>
       </div>
       <p>无盘一体化适配主机：1 主卡 + 2 副卡（<code>weapons-pack</code> 武器装配 + <code>prompt-engine</code> 系统提示词慢演进）。</p>
+      <div class="meta-grid" id="metaGrid">
+        <div class="meta-item"><span class="meta-label">目标提示词路径</span><span class="meta-val" id="metaTarget">探测中...</span></div>
+        <div class="meta-item"><span class="meta-label">初始化 / 静默状态</span><span class="meta-val" id="metaOnboard">待探测</span></div>
+        <div class="meta-item"><span class="meta-label">推荐模板 / 字符数</span><span class="meta-val" id="metaTpl">antigravity_rules</span></div>
+      </div>
     </section>
 
     <section class="card">
-      <h2>1. 原路径双冷备说明</h2>
+      <h2>1. 真实宿主探测与原路径双冷备</h2>
       <ul>
-        <li>每次替换宿主系统提示词前，自动生成两份冷备：原文件同目录 <code>&lt;原文件名&gt;.lzh-bak_&lt;时间戳&gt;</code> + <code>~/.lzh-hub/prompt-backups/&lt;backupId&gt;/</code>。</li>
-        <li>写盘后自动执行 SHA-256 回读核验，支持随时一键无损回滚。</li>
+        <li>探测优先序：Antigravity <code>~/.gemini/AGENTS.md → GEMINI.md</code>；WorkBuddy <code>~/.workbuddy/SOUL.md → SYSTEM_PROMPT.md</code>（优先命中已存在文件）。</li>
+        <li>写盘前自动双冷备：<code>&lt;原文件名&gt;.lzh-bak_&lt;时间戳&gt;</code> + <code>~/.lzh-hub/prompt-backups/&lt;backupId&gt;/</code>，支持 SHA-256 核验与一键回滚。</li>
       </ul>
     </section>
 
     <section class="card">
-      <h2>2. Diff 预览与快捷操作</h2>
-      <p>通过 <code>card_manage</code>（严格保持 7 个 MCP 工具）安全执行，写盘前必须单独确认：</p>
-      <pre id="diffBox">+ 挂盘优先：涉个人偏好、历史决定或 /lzh-hub 时先调 card_read 报动态回执
-+ 按需路由：查 subcards/weapons-pack/methods/router_15.md，严禁并行全量加载
-+ 确认门禁：覆写提示词/改宪章/删文件/发版须用户单独回「好」</pre>
-      <div class="actions">
-        <button class="primary" onclick="emitIntent('prompt_preview_diff')">预览 Diff</button>
-        <button class="primary" onclick="emitIntent('prompt_apply')">备份并替换（需确认）</button>
-        <button onclick="emitIntent('prompt_rollback')">一键回滚</button>
-        <button onclick="emitIntent('prompt_snooze')">暂缓 14 天</button>
+      <h2 id="panelTitle">2. 真实 Diff 预览与提示词协同</h2>
+      <div class="toolbar">
+        <label for="hostSelect">目标宿主：</label>
+        <select id="hostSelect">
+          <option value="antigravity">Antigravity (antigravity_rules)</option>
+          <option value="workbuddy">WorkBuddy (workbuddy_1490)</option>
+          <option value="claude">Claude Code (claude_code_claudemd)</option>
+          <option value="codex">Codex / Cursor (codex_cursor_agentsmd)</option>
+          <option value="cloud">清言 / 纯文字端 (cloud_qingyan_prompt)</option>
+        </select>
+        <button id="btnRefresh" type="button">刷新状态</button>
       </div>
-      <div id="statusMsg" class="status"></div>
+      <pre id="diffBox" aria-live="polite">正在连接宿主读取真实 Diff...</pre>
+
+      <div id="hostActions" class="actions">
+        <button id="btnPreview" class="primary" type="button">预览真实 Diff</button>
+        <button id="btnApplyPrompt" class="primary" type="button">备份并替换（需确认）</button>
+        <button id="btnRollback" type="button">一键回滚</button>
+        <button id="btnSnooze" type="button">暂缓 14 天</button>
+        <button id="btnDoctor" type="button">健康体检 doctor</button>
+      </div>
+
+      <div id="offlineActions" class="actions hidden">
+        <button id="btnCopyCmd" class="primary" type="button">一键复制精准命令</button>
+        <button id="btnCopyApply" type="button">复制确认应用命令</button>
+      </div>
+
+      <div id="confirmModal" class="confirm-box" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
+        <h2 id="confirmTitle">二次确认：即将双冷备并覆写宿主系统提示词</h2>
+        <p id="confirmDetail">确认将按真实 Diff 更新目标文件，并先写入 .lzh-bak_* 与 prompt-backups/ 双冷备。</p>
+        <div class="actions">
+          <button id="btnConfirmApply" class="danger" type="button">确认备份并替换（confirmed_by_user=true）</button>
+          <button id="btnCancelApply" type="button">取消</button>
+        </div>
+      </div>
+
+      <div id="statusMsg" class="status" role="status"></div>
     </section>
 
     <section class="card">
       <h2>3. 双轨 10 → 20 → 30 活继承</h2>
       <ul>
-        <li><strong>纯本地卡包</strong>：整包拷贝卡包目录（含 <code>cardpack.manifest.json</code> 与双副卡），升级 <code>methods/</code> 绝不覆盖 <code>state/</code>。</li>
-        <li><strong>个人 GitHub 私有仓</strong>：新机装播放器即自动 <code>pull</code> 继承、收口 <code>push</code> 交棒，4 锁慢演进（≥14 天 / ≥3 次同 ID 摩擦 / ≥90 分 / 空闲新会话）静默护航。</li>
+        <li><strong>纯本地卡包</strong>：整包拷贝卡包目录（含 <code>cardpack.manifest.json</code> 与双副卡），升级 <code>methods/</code> 100% 不覆盖 <code>state/</code>。</li>
+        <li><strong>个人 GitHub 私有仓</strong>：新机装播放器即自动 <code>pull</code>（单树 blob SHA 跳过，~1.5–3s）、收口 <code>push</code> 交棒，4 锁慢演进静默护航。</li>
       </ul>
     </section>
   </main>
+
   <script>
-    function emitIntent(action) {
-      const msg = document.getElementById('statusMsg');
-      const cmd = 'card_manage({ action: "' + action + '"' + (action === 'prompt_apply' ? ', confirmed_by_user: true' : '') + ' })';
-      if (window.parent && window.parent !== window) {
-        try {
-          window.parent.postMessage({ jsonrpc: '2.0', method: 'ui/lzh-hub/action', params: { action } }, '*');
-        } catch (_) {}
+    (function () {
+      const OFFLINE_TEMPLATES = {
+        antigravity: {
+          template_id: 'antigravity_rules',
+          target_hint: '~/.gemini/AGENTS.md -> ~/.gemini/GEMINI.md',
+          preview: [
+            '# Antigravity 全局工程搭档规则（LZH-hub 0.0.3 满血基准，<=1450 字）',
+            '- 挂盘优先：涉个人偏好/雷区/黑话/工作盒或 /lzh-hub、重读卡时，先调 card_read 并在首行报动态回执',
+            '- 说话与选项：首行结论/问题；表格<=4列每格<=12字；选项统一数字 1/2/3；评估带五级置信度',
+            '- 查证与验证：双源才定；改完跑项目真实测试/构建/lint，禁改测试或压错变绿；只标本地过/模拟过/真机过',
+            '- 三档红线与自救：改宪章/发版/改全局须单回好；连败2次判卡住记 timeline/ 换路（<=3路）'
+          ].join('\n'),
+        },
+        workbuddy: {
+          template_id: 'workbuddy_1490',
+          target_hint: '~/.workbuddy/SOUL.md -> ~/.workbuddy/SYSTEM_PROMPT.md',
+          preview: [
+            '# WorkBuddy 系统提示词紧凑满血版（<=1490 字符）',
+            '身份与LZH-hub协同：先懂再动手，技术准确高于讨好；涉偏好/雷区/工作盒先挂 card_read 并首行报回执。',
+            '查证与防迷失：三查（防偏移/防遗漏/防稀释）；双源查证；改完跑真测；连败2次判卡住换路。',
+            '红线：删改覆盖/全局配置/发版须用户单独回「好」；绝不泄露密钥隐私或私建定时器。'
+          ].join('\n'),
+        },
+        claude: {
+          template_id: 'claude_code_claudemd',
+          target_hint: '~/.claude/CLAUDE.md',
+          preview: [
+            '# CLAUDE.md（LZH-hub 0.0.3 Claude Code 适配版）',
+            '- 挂盘优先：先调 card_read 并在首行输出动态回执；未挂盘退回只读默认卡。',
+            '- 最小改动与实证：先读后改，改完必跑真实测试/构建；不编造未跑结果与版本号。',
+            '- 确认门禁：覆写全局提示词/改宪章/发版先复述并等用户单独回「好」。'
+          ].join('\n'),
+        },
+        codex: {
+          template_id: 'codex_cursor_agentsmd',
+          target_hint: '~/.codex/AGENTS.md / ~/.cursor/AGENTS.md',
+          preview: [
+            '# AGENTS.md（LZH-hub 0.0.3 Codex / Cursor 适配版）',
+            '1. Card Mount First: call card_read and print dynamic receipt on line 1.',
+            '2. Scoped Minimal Edits: read before edit, run real project tests after edits.',
+            '3. Confirmation Gate: require standalone user confirmation before global prompt overwrite or publish.'
+          ].join('\n'),
+        },
+        cloud: {
+          template_id: 'cloud_qingyan_prompt',
+          target_hint: '智谱清言 / 纯文字端个人空间指令',
+          preview: [
+            '# 云端无 MCP 宿主直读指令（LZH-hub 0.0.3）',
+            '1. 挂盘顺序：读 INDEX.md + core.md + style_examples.md + HANDOFF.md + 最近 5 条未作废日记。',
+            '2. 按需读模块：依 INDEX.md 仅读命中的 world/、dossier/ 或 subcards/*/state/。',
+            '3. 表达与红线：结论先行、数字 1/2/3 选项、禁回显任何四级隐私。'
+          ].join('\n'),
+        },
+      };
+
+      const elConnBadge = document.getElementById('connBadge');
+      const elMetaTarget = document.getElementById('metaTarget');
+      const elMetaOnboard = document.getElementById('metaOnboard');
+      const elMetaTpl = document.getElementById('metaTpl');
+      const elHostSelect = document.getElementById('hostSelect');
+      const elDiffBox = document.getElementById('diffBox');
+      const elStatusMsg = document.getElementById('statusMsg');
+      const elHostActions = document.getElementById('hostActions');
+      const elOfflineActions = document.getElementById('offlineActions');
+      const elConfirmModal = document.getElementById('confirmModal');
+      const elConfirmDetail = document.getElementById('confirmDetail');
+
+      let rpcSeq = 1;
+      const pending = new Map();
+      let sepConnected = false;
+      let offlineMode = false;
+      let hostCapabilities = {};
+      let lastStatusData = null;
+
+      function setStatus(text, isErr) {
+        elStatusMsg.textContent = text;
+        elStatusMsg.className = isErr ? 'status error' : 'status';
       }
-      msg.textContent = '已就绪指令：' + cmd;
-    }
+
+      function applyHostContext(ctx) {
+        if (!ctx || typeof ctx !== 'object') return;
+        if (ctx.theme === 'light' || ctx.theme === 'dark') {
+          document.documentElement.setAttribute('data-theme', ctx.theme);
+        }
+        const vars = ctx.styles && ctx.styles.variables;
+        if (vars && typeof vars === 'object') {
+          for (const [k, v] of Object.entries(vars)) {
+            if (typeof k === 'string' && k.startsWith('--') && typeof v === 'string') {
+              document.documentElement.style.setProperty(k, v);
+            }
+          }
+        }
+      }
+
+      function renderDiffLines(lines) {
+        elDiffBox.textContent = '';
+        if (!Array.isArray(lines) || lines.length === 0) {
+          elDiffBox.textContent = '（当前目标文件与模板无差异，或尚未预览 Diff）';
+          return;
+        }
+        for (const line of lines) {
+          const span = document.createElement('span');
+          if (line.startsWith('+')) span.className = 'diff-line-add';
+          else if (line.startsWith('-')) span.className = 'diff-line-del';
+          else span.className = 'diff-line-ctx';
+          span.textContent = line;
+          elDiffBox.appendChild(span);
+        }
+      }
+
+      function renderToolData(data) {
+        if (!data || typeof data !== 'object') return;
+        if (data.action === 'prompt_onboarding_status') {
+          lastStatusData = data;
+          const existsLabel = data.target_exists ? '已存在' : '待创建';
+          elMetaTarget.textContent = `${data.target_path || ''} (${existsLabel}, ${data.target_bytes || 0} B)`;
+          elMetaOnboard.textContent = data.onboarded ? '已初始化 (onboarded)' : (data.snoozed ? '静默中 (snoozed)' : '待开箱引导');
+          elMetaTpl.textContent = data.recommended_template || 'antigravity_rules';
+          setStatus(`状态已更新：target=${data.target_path} | needs_onboarding=${Boolean(data.needs_onboarding)}`, false);
+        } else if (data.action === 'prompt_preview_diff') {
+          elMetaTarget.textContent = `${data.target_path || ''} (${data.target_exists ? '已存在' : '新文件'}, ${data.current_bytes || 0} B)`;
+          elMetaTpl.textContent = `${data.template_id} (${data.template_chars} 字, 隐私命中=${data.privacy_hits})`;
+          renderDiffLines(data.diff_lines);
+          setStatus(`Diff 已加载：+${data.added_lines || 0} / -${data.removed_lines || 0} 行（未写入磁盘）`, false);
+        } else if (data.action === 'prompt_apply') {
+          setStatus(`写盘并 SHA-256 核验通过：${data.target_path} | 备份ID=${data.backup_id}`, false);
+          loadLivePanelData();
+        } else if (data.action === 'prompt_rollback') {
+          setStatus(`已一键无损回滚：${data.target_path} | SHA-256 匹配=${Boolean(data.sha256_match)}`, false);
+          loadLivePanelData();
+        } else if (data.action === 'prompt_snooze') {
+          setStatus(`已暂缓提醒至：${data.snooze_until}`, false);
+          loadLivePanelData();
+        } else if (data.action === 'doctor') {
+          elDiffBox.textContent = JSON.stringify(data, null, 2);
+          setStatus(`体检完成：status=${data.overall_status} | 耗时=${data.elapsed_ms}ms | 工具数=${data.tools_count}`, false);
+        } else if (data.error) {
+          setStatus(`操作拦截：${data.error}`, true);
+        }
+      }
+
+      function parseToolResultPayload(result) {
+        if (!result || typeof result !== 'object') return null;
+        if (result.structuredContent && typeof result.structuredContent === 'object') {
+          return result.structuredContent;
+        }
+        const firstText = Array.isArray(result.content) && result.content[0] ? result.content[0].text : '';
+        if (typeof firstText === 'string' && firstText.trim()) {
+          try {
+            return JSON.parse(firstText);
+          } catch {
+            return { raw_text: firstText };
+          }
+        }
+        return null;
+      }
+
+      function sendRpcRequest(method, params) {
+        return new Promise((resolve, reject) => {
+          if (!window.parent || window.parent === window) {
+            reject(new Error('STANDALONE_BROWSER'));
+            return;
+          }
+          const id = rpcSeq++;
+          const timer = setTimeout(() => {
+            pending.delete(id);
+            reject(new Error('HOST_RPC_TIMEOUT'));
+          }, 8000);
+          pending.set(id, { resolve, reject, timer });
+          window.parent.postMessage({ jsonrpc: '2.0', id, method, params: params || {} }, '*');
+        });
+      }
+
+      function sendRpcNotification(method, params) {
+        if (!window.parent || window.parent === window) return;
+        window.parent.postMessage({ jsonrpc: '2.0', method, params: params || {} }, '*');
+      }
+
+      async function callManageTool(args) {
+        if (offlineMode || !sepConnected) {
+          renderOfflineTemplate();
+          return;
+        }
+        try {
+          const res = await sendRpcRequest('tools/call', {
+            name: 'card_manage',
+            arguments: args,
+          });
+          const payload = parseToolResultPayload(res);
+          if (res?.isError) {
+            setStatus(`调用失败：${payload?.error || 'MCP_TOOL_ERROR'}`, true);
+            return;
+          }
+          renderToolData(payload);
+        } catch (err) {
+          setStatus(`调用异常：${err.message}`, true);
+        }
+      }
+
+      async function loadLivePanelData() {
+        const host = elHostSelect.value;
+        await callManageTool({ action: 'prompt_onboarding_status', host });
+        await callManageTool({ action: 'prompt_preview_diff', host });
+      }
+
+      function renderOfflineTemplate() {
+        const host = elHostSelect.value;
+        const tpl = OFFLINE_TEMPLATES[host] || OFFLINE_TEMPLATES.antigravity;
+        elMetaTarget.textContent = tpl.target_hint;
+        elMetaOnboard.textContent = '独立浏览器离线预览';
+        elMetaTpl.textContent = `${tpl.template_id} (5 套模板之一)`;
+        elDiffBox.textContent = tpl.preview;
+        setStatus(`已切换离线模板预览：${tpl.template_id}（可直接复制精确指令到宿主运行）`, false);
+      }
+
+      function enterOfflineMode(reason) {
+        offlineMode = true;
+        sepConnected = false;
+        elConnBadge.textContent = 'v0.0.3 · 独立浏览器离线预览';
+        elConnBadge.className = 'badge warn';
+        document.getElementById('panelTitle').textContent = '2. 5 套宿主模板真实预览 ＋ 一键复制精准命令';
+        elHostActions.classList.add('hidden');
+        elOfflineActions.classList.remove('hidden');
+        renderOfflineTemplate();
+        if (reason) {
+          setStatus(`离线模式：${reason}`, false);
+        }
+      }
+
+      function copyCommandText(cmd) {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          navigator.clipboard.writeText(cmd).then(
+            () => setStatus(`已复制命令：${cmd}`, false),
+            () => fallbackCopy(cmd)
+          );
+          return;
+        }
+        fallbackCopy(cmd);
+      }
+
+      function fallbackCopy(cmd) {
+        const ta = document.createElement('textarea');
+        ta.value = cmd;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        try {
+          document.execCommand('copy');
+          setStatus(`已复制命令：${cmd}`, false);
+        } catch {
+          setStatus(`请手动复制：${cmd}`, false);
+        }
+        document.body.removeChild(ta);
+      }
+
+      window.addEventListener('message', (event) => {
+        const msg = event.data;
+        if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0') return;
+        if (msg.id !== undefined && pending.has(msg.id)) {
+          const entry = pending.get(msg.id);
+          pending.delete(msg.id);
+          clearTimeout(entry.timer);
+          if (msg.error) entry.reject(new Error(msg.error.message || 'JSON_RPC_ERROR'));
+          else entry.resolve(msg.result);
+          return;
+        }
+        if (msg.method === 'ui/notifications/host-context-changed') {
+          applyHostContext(msg.params);
+        } else if (msg.method === 'ui/notifications/tool-result') {
+          renderToolData(parseToolResultPayload(msg.params));
+        } else if (msg.method === 'ui/notifications/tool-input') {
+          const host = msg.params?.arguments?.host;
+          if (host && OFFLINE_TEMPLATES[host]) elHostSelect.value = host;
+        }
+      });
+
+      document.getElementById('btnRefresh').addEventListener('click', () => {
+        if (offlineMode) renderOfflineTemplate();
+        else loadLivePanelData();
+      });
+      elHostSelect.addEventListener('change', () => {
+        if (offlineMode) renderOfflineTemplate();
+        else loadLivePanelData();
+      });
+      document.getElementById('btnPreview').addEventListener('click', () => {
+        callManageTool({ action: 'prompt_preview_diff', host: elHostSelect.value });
+      });
+      document.getElementById('btnApplyPrompt').addEventListener('click', () => {
+        const target = lastStatusData?.target_path || (OFFLINE_TEMPLATES[elHostSelect.value]?.target_hint || '');
+        elConfirmDetail.textContent = `确认覆写 ${target}？写盘前会自动生成同目录 .lzh-bak_<时间戳> 与 ~/.lzh-hub/prompt-backups/ 双冷备。`;
+        elConfirmModal.classList.add('open');
+      });
+      document.getElementById('btnCancelApply').addEventListener('click', () => {
+        elConfirmModal.classList.remove('open');
+        setStatus('已取消写盘，目标提示词文件未改动。', false);
+      });
+      document.getElementById('btnConfirmApply').addEventListener('click', () => {
+        elConfirmModal.classList.remove('open');
+        callManageTool({ action: 'prompt_apply', host: elHostSelect.value, confirmed_by_user: true });
+      });
+      document.getElementById('btnRollback').addEventListener('click', () => {
+        callManageTool({ action: 'prompt_rollback', host: elHostSelect.value });
+      });
+      document.getElementById('btnSnooze').addEventListener('click', () => {
+        callManageTool({ action: 'prompt_snooze', days: 14 });
+      });
+      document.getElementById('btnDoctor').addEventListener('click', () => {
+        callManageTool({ action: 'doctor', host: elHostSelect.value });
+      });
+      document.getElementById('btnCopyCmd').addEventListener('click', () => {
+        const h = elHostSelect.value;
+        copyCommandText(`card_manage({ action: "prompt_preview_diff", host: "${h}" })`);
+      });
+      document.getElementById('btnCopyApply').addEventListener('click', () => {
+        const h = elHostSelect.value;
+        copyCommandText(`card_manage({ action: "prompt_apply", host: "${h}", confirmed_by_user: true })`);
+      });
+
+      if (!window.parent || window.parent === window) {
+        enterOfflineMode('未处于宿主 iframe 内，已显示 5 套模板真实预览');
+        return;
+      }
+
+      const initTimeout = setTimeout(() => {
+        if (!sepConnected) enterOfflineMode('宿主未响应 ui/initialize，已降级为离线模板预览');
+      }, 900);
+
+      sendRpcRequest('ui/initialize', {
+        appInfo: { name: 'LZH-hub Welcome', version: '0.0.3' },
+        appCapabilities: {},
+        protocolVersion: '2026-01-26',
+      })
+        .then((res) => {
+          clearTimeout(initTimeout);
+          sepConnected = true;
+          hostCapabilities = res?.hostCapabilities || {};
+          applyHostContext(res?.hostContext);
+          elConnBadge.textContent = 'v0.0.3 · SEP-1865 已连接';
+          elConnBadge.className = 'badge ok';
+          sendRpcNotification('ui/notifications/initialized', {});
+          if (hostCapabilities.serverTools !== false) {
+            loadLivePanelData();
+          }
+        })
+        .catch(() => {
+          clearTimeout(initTimeout);
+          enterOfflineMode('ui/initialize 握手降级');
+        });
+    })();
   </script>
 </body>
 </html>
