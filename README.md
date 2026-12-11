@@ -7,9 +7,10 @@
 - **个人 GitHub 私有仓轨**：配一次环境变量 PAT，新机装播放器即自动 `pull` 继承 `10→20→30`、收口 `push` 交棒，并支持 `--install-subcards` 一键插副卡装全套技能。
 
 ## 随身卡包 ＋ 双 7 甜点架构（0.0.3）
-- **1 主卡＋1 全能副卡**：`cardpack.manifest.json` 统管主卡 `lzh-work`（7 顶级分区：`profile / timeline / boxes / models / evals / world / dossier`）与唯一全能副卡 `subcards/weapons-pack`（`< 2.5 MB`，内部 `methods/` 只读版本化与 `state/` 10→20→30 只增继承硬隔离），严禁把技能拆碎成多张副卡。
+- **1 主卡＋2 副卡**：`cardpack.manifest.json` 统管主卡 `lzh-work`（7 顶级分区：`profile / timeline / boxes / models / evals / world / dossier`）、第一副卡 `subcards/weapons-pack`（`< 2.5 MB`）与第二副卡 `subcards/prompt-engine`（`< 500 KB`，5 宿主系统提示词模板＋原路径 `.lzh-bak_*` 双冷备一键回滚＋4 锁防打扰慢演进）。
+- **三档高定开箱大引导**：Antigravity 原生 `hooks.json` `SessionStart`（0 定时）＋ MCP App `ui://lzh-hub/welcome.html`；Claude/Codex 首轮礼貌引导；WorkBuddy/其他端本地离线高定迎宾页 `~/.lzh-hub/runtime/ui/welcome.html`。
 - **15 行按需技能路由（三阶段渐进式披露）**：先中文分类触发 → 再读 `SKILL.md` → 按需单读 `references/`；未装对应技能的跨端宿主自动优雅跳过零报错。
-- **7 个甜点 MCP 工具（仅 `card_read` 常驻）**：`card_read`（热载 `≤9,600 B` + 按需模块含 `subcards/`）、`card_search`（7 分区 + `subcards/*/state/*.md` 中英 BM25 `≤4,000 B`）、`card_manage`（`list/switch/create/migrate/list_subcards/inspect_subcard`）、`card_log`、`card_sync`（双向乐观锁 + `skip_subcard_methods` 省流）、`card_distill`、`card_exam`。（100% 向下兼容 `0.0.1` / `0.0.2` 老卡与旧 11 别名。）
+- **7 个甜点 MCP 工具（仅 `card_read` 常驻）**：`card_read`（热载 `≤9,600 B` + 按需模块含 `subcards/` + MCP App 元数据）、`card_search`、`card_manage`（含 `prompt_*` 6 动作）、`card_log`、`card_sync`、`card_distill`、`card_exam`。（100% 向下兼容 `0.0.1` / `0.0.2` 老卡与旧 11 别名。）
 - **四级隐私防线（Tier-0~3）＋ 纯文字零代码内芯**：严格拦截密钥令牌、个人证件手机号、Tier-2 自定义词及 Tier-3 硬件 UUID/序列号/MAC/云桶号/凭据文件名；`skills/lzh-hub/` 100% 纯 Markdown。
 
 ## 全 OS 实测与兼容矩阵

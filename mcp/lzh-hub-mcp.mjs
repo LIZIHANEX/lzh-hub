@@ -4794,7 +4794,324 @@ function handlePruneTimeline(ctx, args = {}) {
   };
 }
 
-function handleCardManage(ctx, args = {}) {
+function getLzhHubHomeDir() {
+  if (process.env.LZH_HUB_HOME) {
+    return path.resolve(expandHome(process.env.LZH_HUB_HOME));
+  }
+  return path.join(os.homedir(), '.lzh-hub');
+}
+
+function getOnboardingStatePath() {
+  return path.join(getLzhHubHomeDir(), 'onboarding-state.json');
+}
+
+function readOnboardingState() {
+  const p = getOnboardingStatePath();
+  const base = {
+    version: PLAYER_VERSION,
+    onboarded: false,
+    snooze_until: null,
+    last_prompt_updated_at: null,
+    last_backup_id: null,
+    last_target_path: null,
+    last_template_id: null,
+  };
+  if (!fs.existsSync(p)) return base;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, ''));
+    return { ...base, ...(parsed && typeof parsed === 'object' ? parsed : {}) };
+  } catch {
+    return base;
+  }
+}
+
+function writeOnboardingState(state) {
+  const p = getOnboardingStatePath();
+  writeUtf8NoBom(p, JSON.stringify({ ...state, version: PLAYER_VERSION, updated_at: new Date().toISOString() }, null, 2) + '\n');
+  return p;
+}
+
+function assertSafeTargetPromptPath(rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) {
+    throw new Error('INVALID_TARGET_PATH: target_path is empty');
+  }
+  const trimmed = rawPath.trim();
+  if (trimmed.includes('\0')) {
+    throw new Error('PATH_TRAVERSAL_BLOCKED: null byte in target_path');
+  }
+  if (trimmed.split(/[\\/]+/).some((s) => s === '..')) {
+    throw new Error('PATH_TRAVERSAL_BLOCKED: parent traversal (..) rejected in target_path');
+  }
+  return path.resolve(expandHome(trimmed));
+}
+
+function resolveHostPromptTarget(args = {}) {
+  if (args.target_path) {
+    return assertSafeTargetPromptPath(args.target_path);
+  }
+  const host = String(args.host || 'antigravity').trim().toLowerCase();
+  const home = os.homedir();
+  switch (host) {
+    case 'claude':
+    case 'claude-code':
+      return path.join(home, '.claude', 'CLAUDE.md');
+    case 'codex':
+      return path.join(home, '.codex', 'AGENTS.md');
+    case 'cursor':
+      return path.join(home, '.cursor', 'AGENTS.md');
+    case 'workbuddy':
+      return path.join(home, '.workbuddy', 'SYSTEM_PROMPT.md');
+    case 'antigravity':
+    default:
+      return path.join(home, '.gemini', 'GEMINI.md');
+  }
+}
+
+const PROMPT_TEMPLATE_IDS = [
+  'antigravity_rules',
+  'workbuddy_1490',
+  'claude_code_claudemd',
+  'codex_cursor_agentsmd',
+  'cloud_qingyan_prompt',
+];
+
+function recommendTemplateId(host) {
+  const h = String(host || 'antigravity').trim().toLowerCase();
+  if (h === 'claude' || h === 'claude-code') return 'claude_code_claudemd';
+  if (h === 'codex' || h === 'cursor') return 'codex_cursor_agentsmd';
+  if (h === 'workbuddy') return 'workbuddy_1490';
+  if (h === 'cloud' || h === 'qingyan') return 'cloud_qingyan_prompt';
+  return 'antigravity_rules';
+}
+
+function resolvePromptTemplate(ctx, args = {}) {
+  const id = args.template_id
+    ? assertSafeSegment(args.template_id, 'template_id')
+    : recommendTemplateId(args.host);
+  if (!PROMPT_TEMPLATE_IDS.includes(id)) {
+    throw new Error(`UNKNOWN_TEMPLATE_ID: "${id}" must be one of ${PROMPT_TEMPLATE_IDS.join('|')}`);
+  }
+  const vaultTpl = path.join(ctx.vaultRoot, 'subcards', 'prompt-engine', 'methods', 'templates', `${id}.md`);
+  const defaultTpl = path.join(getPluginRoot(), 'defaults', 'prompt-engine', 'methods', 'templates', `${id}.md`);
+  if (fs.existsSync(vaultTpl)) {
+    return { template_id: id, template_path: vaultTpl, content: fs.readFileSync(vaultTpl, 'utf8'), source: 'vault' };
+  }
+  if (fs.existsSync(defaultTpl)) {
+    return { template_id: id, template_path: defaultTpl, content: fs.readFileSync(defaultTpl, 'utf8'), source: 'defaults' };
+  }
+  throw new Error(`TEMPLATE_NOT_FOUND: ${id}.md`);
+}
+
+function computeLineDiff(oldText, newText) {
+  const oldLines = oldText ? oldText.replace(/\r\n/g, '\n').split('\n') : [];
+  const newLines = newText ? newText.replace(/\r\n/g, '\n').split('\n') : [];
+  const oldSet = new Set(oldLines);
+  const newSet = new Set(newLines);
+  const diffLines = [];
+  let removed = 0;
+  let added = 0;
+  for (const line of oldLines) {
+    if (!newSet.has(line)) {
+      removed += 1;
+      if (diffLines.length < 120) diffLines.push(`- ${line}`);
+    }
+  }
+  for (const line of newLines) {
+    if (!oldSet.has(line)) {
+      added += 1;
+      if (diffLines.length < 120) diffLines.push(`+ ${line}`);
+    }
+  }
+  return { added_lines: added, removed_lines: removed, diff_lines: diffLines };
+}
+
+function handlePromptOnboardingStatus(ctx, args = {}) {
+  const state = readOnboardingState();
+  const targetPath = resolveHostPromptTarget(args);
+  const targetExists = fs.existsSync(targetPath);
+  const targetBytes = targetExists ? fs.statSync(targetPath).size : 0;
+  const snoozeMs = state.snooze_until ? Date.parse(state.snooze_until) : 0;
+  const snoozed = Number.isFinite(snoozeMs) && snoozeMs > Date.now();
+  const needsOnboarding = !state.onboarded && !snoozed;
+  return {
+    ok: true,
+    action: 'prompt_onboarding_status',
+    needs_onboarding: needsOnboarding,
+    onboarded: Boolean(state.onboarded),
+    snoozed,
+    snooze_until: state.snooze_until || null,
+    target_path: targetPath,
+    target_exists: targetExists,
+    target_bytes: targetBytes,
+    recommended_template: recommendTemplateId(args.host),
+    available_templates: PROMPT_TEMPLATE_IDS,
+    onboarding_state: state,
+  };
+}
+
+function handlePromptPreviewDiff(ctx, args = {}) {
+  const targetPath = resolveHostPromptTarget(args);
+  const targetExists = fs.existsSync(targetPath);
+  const currentText = targetExists ? fs.readFileSync(targetPath, 'utf8') : '';
+  const tpl = resolvePromptTemplate(ctx, args);
+  const privacyHits = scanPrivacyAndSecrets(tpl.content);
+  const diff = computeLineDiff(currentText, tpl.content);
+  const charBudgetOk = tpl.template_id === 'workbuddy_1490' ? tpl.content.length <= 1490 : tpl.content.length <= 4000;
+  return {
+    ok: true,
+    action: 'prompt_preview_diff',
+    target_path: targetPath,
+    target_exists: targetExists,
+    template_id: tpl.template_id,
+    template_source: tpl.source,
+    current_bytes: Buffer.byteLength(currentText, 'utf8'),
+    template_bytes: Buffer.byteLength(tpl.content, 'utf8'),
+    template_chars: tpl.content.length,
+    char_budget_ok: charBudgetOk,
+    privacy_hits: privacyHits.length,
+    ...diff,
+  };
+}
+
+async function handlePromptApply(ctx, args = {}) {
+  if (args.confirmed_by_user !== true) {
+    throw new Error('CONFIRMATION_REQUIRED: prompt_apply requires confirmed_by_user=true after user standalone confirmation');
+  }
+  const targetPath = resolveHostPromptTarget(args);
+  const tpl = resolvePromptTemplate(ctx, args);
+  const backupDir = path.join(getLzhHubHomeDir(), 'prompt-backups');
+  const { applyHostPrompt } = await import('./restore_host_prompt.mjs');
+  const applyRes = applyHostPrompt({
+    target: targetPath,
+    prompt: tpl.template_path,
+    backupDir,
+    siblingBackup: true,
+  });
+  const state = readOnboardingState();
+  state.onboarded = true;
+  state.snooze_until = null;
+  state.last_prompt_updated_at = new Date().toISOString();
+  state.last_backup_id = applyRes.backup_id;
+  state.last_target_path = targetPath;
+  state.last_template_id = tpl.template_id;
+  const statePath = writeOnboardingState(state);
+  return {
+    ok: true,
+    action: 'prompt_apply',
+    ...applyRes,
+    template_id: tpl.template_id,
+    template_source: tpl.source,
+    onboarding_state_path: statePath,
+  };
+}
+
+async function handlePromptRollback(ctx, args = {}) {
+  const state = readOnboardingState();
+  const targetPath = args.target_path ? assertSafeTargetPromptPath(args.target_path) : state.last_target_path || resolveHostPromptTarget(args);
+  const backupId = args.backup_id || state.last_backup_id || undefined;
+  const backupDir = path.join(getLzhHubHomeDir(), 'prompt-backups');
+  const { restoreHostPrompt } = await import('./restore_host_prompt.mjs');
+  const restoreRes = restoreHostPrompt({
+    target: targetPath,
+    backupDir,
+    backupId,
+  });
+  return {
+    ok: true,
+    action: 'prompt_rollback',
+    ...restoreRes,
+  };
+}
+
+function handlePromptSnooze(args = {}) {
+  const days = Math.min(90, Math.max(1, Number(args.days || 14)));
+  const snoozeUntil = new Date(Date.now() + days * 86400000).toISOString();
+  const state = readOnboardingState();
+  state.snooze_until = snoozeUntil;
+  const statePath = writeOnboardingState(state);
+  return {
+    ok: true,
+    action: 'prompt_snooze',
+    days,
+    snooze_until: snoozeUntil,
+    onboarding_state_path: statePath,
+  };
+}
+
+function scanMaxFrictionCount(vaultRoot) {
+  const sigDir = path.join(vaultRoot, 'subcards', 'prompt-engine', 'state', 'signals');
+  if (!fs.existsSync(sigDir)) return 0;
+  let maxCount = 0;
+  for (const name of fs.readdirSync(sigDir)) {
+    if (!name.endsWith('.md') || name.toLowerCase() === 'readme.md') continue;
+    const text = fs.readFileSync(path.join(sigDir, name), 'utf8');
+    const matches = text.matchAll(/(?:count|累计)[：:]\s*(\d+)/gi);
+    for (const m of matches) {
+      const val = Number(m[1]);
+      if (Number.isFinite(val) && val > maxCount) maxCount = val;
+    }
+  }
+  return maxCount;
+}
+
+function handlePromptEvolutionCheck(ctx, args = {}) {
+  const state = readOnboardingState();
+  let daysSinceUpdate = 0;
+  if (typeof args.days_since_update === 'number') {
+    daysSinceUpdate = args.days_since_update;
+  } else if (state.last_prompt_updated_at) {
+    const t = Date.parse(state.last_prompt_updated_at);
+    if (Number.isFinite(t)) {
+      daysSinceUpdate = Math.floor((Date.now() - t) / 86400000);
+    }
+  }
+  const newDiaryCount = typeof args.new_diary_count === 'number' ? args.new_diary_count : 0;
+  const distinctTasks = typeof args.distinct_tasks === 'number' ? args.distinct_tasks : 0;
+  const maxFrictionCount =
+    typeof args.max_friction_count === 'number' ? args.max_friction_count : scanMaxFrictionCount(ctx.vaultRoot);
+  const hasNewSubcard = Boolean(args.has_new_subcard);
+  const examScore = typeof args.proposal_exam_score === 'number' ? args.proposal_exam_score : 0;
+  const privacyHits =
+    typeof args.proposal_text === 'string' ? scanPrivacyAndSecrets(args.proposal_text).length : 0;
+  const isIdleNewSession = args.is_idle_new_session === true;
+
+  const lock1 = daysSinceUpdate >= 14 || (newDiaryCount >= 20 && distinctTasks >= 5);
+  const lock2 = maxFrictionCount >= 3 || hasNewSubcard;
+  const lock3 = examScore >= 90 && privacyHits === 0;
+  const lock4 = isIdleNewSession;
+
+  const missingLocks = [];
+  if (!lock1) missingLocks.push('lock1_time_or_activity');
+  if (!lock2) missingLocks.push('lock2_signal_or_new_subcard');
+  if (!lock3) missingLocks.push('lock3_quality_and_privacy');
+  if (!lock4) missingLocks.push('lock4_idle_new_session');
+
+  const shouldNotify = lock1 && lock2 && lock3 && lock4;
+  return {
+    ok: true,
+    action: 'prompt_evolution_check',
+    should_notify: shouldNotify,
+    locks: {
+      lock1_time_or_activity: lock1,
+      lock2_signal_or_new_subcard: lock2,
+      lock3_quality_and_privacy: lock3,
+      lock4_idle_new_session: lock4,
+    },
+    missing_locks: missingLocks,
+    metrics: {
+      days_since_update: daysSinceUpdate,
+      new_diary_count: newDiaryCount,
+      distinct_tasks: distinctTasks,
+      max_friction_count: maxFrictionCount,
+      has_new_subcard: hasNewSubcard,
+      proposal_exam_score: examScore,
+      privacy_hits: privacyHits,
+      is_idle_new_session: isIdleNewSession,
+    },
+  };
+}
+
+async function handleCardManage(ctx, args = {}) {
   const action = String(args.action || '').trim().toLowerCase();
   switch (action) {
     case 'list':
@@ -4809,8 +5126,22 @@ function handleCardManage(ctx, args = {}) {
       return handleListSubcards(ctx);
     case 'inspect_subcard':
       return handleInspectSubcard(ctx, args);
+    case 'prompt_onboarding_status':
+      return handlePromptOnboardingStatus(ctx, args);
+    case 'prompt_preview_diff':
+      return handlePromptPreviewDiff(ctx, args);
+    case 'prompt_apply':
+      return await handlePromptApply(ctx, args);
+    case 'prompt_rollback':
+      return await handlePromptRollback(ctx, args);
+    case 'prompt_snooze':
+      return handlePromptSnooze(args);
+    case 'prompt_evolution_check':
+      return handlePromptEvolutionCheck(ctx, args);
     default:
-      throw new Error(`INVALID_MANAGE_ACTION: "${action}" must be list|switch|create|migrate|list_subcards|inspect_subcard`);
+      throw new Error(
+        `INVALID_MANAGE_ACTION: "${action}" must be list|switch|create|migrate|list_subcards|inspect_subcard|prompt_onboarding_status|prompt_preview_diff|prompt_apply|prompt_rollback|prompt_snooze|prompt_evolution_check`
+      );
   }
 }
 
@@ -4859,6 +5190,15 @@ export const TOOLS = [
         force_sync: { type: 'boolean', description: 'Force remote sync even when reading a specific module.' },
       },
     },
+    _meta: {
+      ui: { resourceUri: 'ui://lzh-hub/welcome.html' },
+      'com.google.antigravity/ui': {
+        entrypoints: [
+          { type: 'aux_pane', title: 'LZH-hub 开箱与提示词协同' },
+          { type: 'global', title: 'LZH-hub' },
+        ],
+      },
+    },
   },
   {
     name: 'card_search',
@@ -4879,13 +5219,43 @@ export const TOOLS = [
   {
     name: 'card_manage',
     description:
-      '6-in-1 card & cardpack lifecycle tool: list cards, switch active card, create editable card, migrate from starter-disc, or list_subcards / inspect_subcard in cardpack.',
+      'Card, cardpack & prompt-engine lifecycle tool: list/switch/create/migrate cards, list_subcards/inspect_subcard, or manage host prompt onboarding & 4-lock slow evolution (prompt_onboarding_status/prompt_preview_diff/prompt_apply/prompt_rollback/prompt_snooze/prompt_evolution_check).',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['list', 'switch', 'create', 'migrate', 'list_subcards', 'inspect_subcard'] },
+        action: {
+          type: 'string',
+          enum: [
+            'list',
+            'switch',
+            'create',
+            'migrate',
+            'list_subcards',
+            'inspect_subcard',
+            'prompt_onboarding_status',
+            'prompt_preview_diff',
+            'prompt_apply',
+            'prompt_rollback',
+            'prompt_snooze',
+            'prompt_evolution_check',
+          ],
+        },
         card_id: { type: 'string' },
         subcard_id: { type: 'string', description: 'Optional subcard ID for inspect_subcard (defaults to weapons-pack).' },
+        host: { type: 'string', description: 'Host identifier for prompt_* actions (antigravity|claude|codex|cursor|workbuddy|cloud).' },
+        target_path: { type: 'string', description: 'Explicit target prompt file path for prompt_* actions.' },
+        template_id: { type: 'string', description: 'Template ID in subcards/prompt-engine/methods/templates/.' },
+        confirmed_by_user: { type: 'boolean', description: 'Must be true for prompt_apply after user standalone confirmation.' },
+        backup_id: { type: 'string', description: 'Optional backup ID for prompt_rollback.' },
+        days: { type: 'number', description: 'Snooze duration in days (default 14).' },
+        days_since_update: { type: 'number' },
+        new_diary_count: { type: 'number' },
+        distinct_tasks: { type: 'number' },
+        max_friction_count: { type: 'number' },
+        has_new_subcard: { type: 'boolean' },
+        proposal_exam_score: { type: 'number' },
+        proposal_text: { type: 'string' },
+        is_idle_new_session: { type: 'boolean' },
         new_card_id: { type: 'string' },
         display_name: { type: 'string' },
         owner: { type: 'string' },
@@ -5049,7 +5419,7 @@ export async function dispatchToolCall(name, args = {}) {
       res = handleCardSearch(ctx, resolvedArgs);
       break;
     case 'card_manage':
-      res = handleCardManage(ctx, resolvedArgs);
+      res = await handleCardManage(ctx, resolvedArgs);
       break;
     case 'card_log':
       res = handleCardLog(ctx, resolvedArgs);
@@ -5086,7 +5456,7 @@ async function handleJsonRpcRequest(msg) {
       id,
       result: {
         protocolVersion: params?.protocolVersion || SUPPORTED_PROTOCOL,
-        capabilities: { tools: {} },
+        capabilities: { tools: {}, resources: {} },
         serverInfo: { name: SERVER_NAME, version: PLAYER_VERSION },
       },
     };
@@ -5096,6 +5466,46 @@ async function handleJsonRpcRequest(msg) {
   }
   if (method === 'tools/list') {
     return { jsonrpc: '2.0', id, result: { tools: TOOLS } };
+  }
+  if (method === 'resources/list') {
+    return {
+      jsonrpc: '2.0',
+      id,
+      result: {
+        resources: [
+          {
+            uri: 'ui://lzh-hub/welcome.html',
+            name: 'LZH-hub 开箱与提示词协同',
+            description: 'LZH-hub 0.0.3 离线高定迎宾页与第二副卡系统提示词 Diff/双冷备回滚面板',
+            mimeType: 'text/html;profile=mcp-app',
+          },
+        ],
+      },
+    };
+  }
+  if (method === 'resources/read') {
+    const uri = String(params?.uri || '').trim();
+    if (uri !== 'ui://lzh-hub/welcome.html') {
+      return { jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown resource uri: ${uri}` } };
+    }
+    const htmlPath = path.join(getPluginRoot(), 'ui', 'welcome.html');
+    if (!fs.existsSync(htmlPath)) {
+      return { jsonrpc: '2.0', id, error: { code: -32603, message: 'welcome.html not found in plugin root' } };
+    }
+    const html = fs.readFileSync(htmlPath, 'utf8');
+    return {
+      jsonrpc: '2.0',
+      id,
+      result: {
+        contents: [
+          {
+            uri: 'ui://lzh-hub/welcome.html',
+            mimeType: 'text/html;profile=mcp-app',
+            text: html,
+          },
+        ],
+      },
+    };
   }
   if (method === 'tools/call') {
     const toolName = params?.name;

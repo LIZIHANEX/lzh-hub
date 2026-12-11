@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LZH-hub 0.0.3 · 开箱引导与提示词协同</title>
+  <style>
+    :root {
+      --bg: var(--vscode-editor-background, #0f1115);
+      --surface: var(--vscode-sideBar-background, #171a21);
+      --border: var(--vscode-panel-border, rgba(148, 163, 184, 0.22));
+      --fg: var(--vscode-editor-foreground, #e5e7eb);
+      --muted: var(--vscode-descriptionForeground, #9ca3af);
+      --accent: var(--vscode-button-background, #3b82f6);
+      --accent-fg: var(--vscode-button-foreground, #ffffff);
+      --ok: #10b981;
+      --warn: #f59e0b;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: var(--vscode-editor-background, #f8fafc);
+        --surface: var(--vscode-sideBar-background, #ffffff);
+        --border: var(--vscode-panel-border, rgba(15, 23, 42, 0.12));
+        --fg: var(--vscode-editor-foreground, #0f172a);
+        --muted: var(--vscode-descriptionForeground, #475569);
+        --accent: var(--vscode-button-background, #2563eb);
+        --accent-fg: var(--vscode-button-foreground, #ffffff);
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--fg);
+      line-height: 1.55;
+    }
+    .wrap { max-width: 820px; margin: 0 auto; display: grid; gap: 16px; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px 18px;
+    }
+    .header { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+    h1 { font-size: 18px; margin: 0; font-weight: 600; letter-spacing: -0.01em; }
+    .badge {
+      font-size: 12px;
+      font-family: var(--mono);
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    h2 { font-size: 14px; margin: 0 0 8px; font-weight: 600; }
+    p, li { font-size: 13px; color: var(--muted); margin: 4px 0; }
+    code, pre { font-family: var(--mono); font-size: 12px; }
+    pre {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      overflow-x: auto;
+      max-height: 220px;
+      margin: 8px 0 0;
+      color: var(--fg);
+    }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+    button {
+      font-family: var(--sans);
+      font-size: 13px;
+      padding: 7px 14px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--fg);
+      cursor: pointer;
+      transition: opacity 0.15s ease;
+    }
+    button.primary {
+      background: var(--accent);
+      color: var(--accent-fg);
+      border-color: transparent;
+    }
+    button:hover { opacity: 0.88; }
+    @media (prefers-reduced-motion: reduce) {
+      * { transition: none !important; animation: none !important; }
+    }
+    .status { font-size: 12px; font-family: var(--mono); margin-top: 10px; color: var(--ok); }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <section class="card">
+      <div class="header">
+        <h1>LZH-hub 随身卡包 · 开箱与系统提示词协同</h1>
+        <span class="badge">v0.0.3 · 双 7 甜点 · 零定时器</span>
+      </div>
+      <p>无盘一体化适配主机：1 主卡 + 2 副卡（<code>weapons-pack</code> 武器装配 + <code>prompt-engine</code> 系统提示词慢演进）。</p>
+    </section>
+
+    <section class="card">
+      <h2>1. 原路径双冷备说明</h2>
+      <ul>
+        <li>每次替换宿主系统提示词前，自动生成两份冷备：原文件同目录 <code>&lt;原文件名&gt;.lzh-bak_&lt;时间戳&gt;</code> + <code>~/.lzh-hub/prompt-backups/&lt;backupId&gt;/</code>。</li>
+        <li>写盘后自动执行 SHA-256 回读核验，支持随时一键无损回滚。</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>2. Diff 预览与快捷操作</h2>
+      <p>通过 <code>card_manage</code>（严格保持 7 个 MCP 工具）安全执行，写盘前必须单独确认：</p>
+      <pre id="diffBox">+ 挂盘优先：涉个人偏好、历史决定或 /lzh-hub 时先调 card_read 报动态回执
++ 按需路由：查 subcards/weapons-pack/methods/router_15.md，严禁并行全量加载
++ 确认门禁：覆写提示词/改宪章/删文件/发版须用户单独回「好」</pre>
+      <div class="actions">
+        <button class="primary" onclick="emitIntent('prompt_preview_diff')">预览 Diff</button>
+        <button class="primary" onclick="emitIntent('prompt_apply')">备份并替换（需确认）</button>
+        <button onclick="emitIntent('prompt_rollback')">一键回滚</button>
+        <button onclick="emitIntent('prompt_snooze')">暂缓 14 天</button>
+      </div>
+      <div id="statusMsg" class="status"></div>
+    </section>
+
+    <section class="card">
+      <h2>3. 双轨 10 → 20 → 30 活继承</h2>
+      <ul>
+        <li><strong>纯本地卡包</strong>：整包拷贝卡包目录（含 <code>cardpack.manifest.json</code> 与双副卡），升级 <code>methods/</code> 绝不覆盖 <code>state/</code>。</li>
+        <li><strong>个人 GitHub 私有仓</strong>：新机装播放器即自动 <code>pull</code> 继承、收口 <code>push</code> 交棒，4 锁慢演进（≥14 天 / ≥3 次同 ID 摩擦 / ≥90 分 / 空闲新会话）静默护航。</li>
+      </ul>
+    </section>
+  </main>
+  <script>
+    function emitIntent(action) {
+      const msg = document.getElementById('statusMsg');
+      const cmd = 'card_manage({ action: "' + action + '"' + (action === 'prompt_apply' ? ', confirmed_by_user: true' : '') + ' })';
+      if (window.parent && window.parent !== window) {
+        try {
+          window.parent.postMessage({ jsonrpc: '2.0', method: 'ui/lzh-hub/action', params: { action } }, '*');
+        } catch (_) {}
+      }
+      msg.textContent = '已就绪指令：' + cmd;
+    }
+  </script>
+</body>
+</html>

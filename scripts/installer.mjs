@@ -386,7 +386,7 @@ function installSubcardSkills({ homeDir, lzhRoot, vaultRoot, selectedHosts }) {
   for (const host of selectedHosts) {
     const skillsParent =
       host.mode === 'full-plugin'
-        ? path.join(homeDir, '.gemini', 'skills')
+        ? path.join(homeDir, '.gemini', 'antigravity', 'skills')
         : path.dirname(host.targetDir);
     fs.mkdirSync(skillsParent, { recursive: true });
     for (const pkg of allPackages) {
@@ -473,6 +473,22 @@ export function runInstall(options = {}) {
     path.join(PLAYER_ROOT, 'templates', 'planner-4box'),
     path.join(runtimeDir, 'templates', 'planner-4box')
   );
+  if (fs.existsSync(path.join(PLAYER_ROOT, 'defaults', 'prompt-engine'))) {
+    copyDirRecursive(
+      path.join(PLAYER_ROOT, 'defaults', 'prompt-engine'),
+      path.join(runtimeDir, 'defaults', 'prompt-engine')
+    );
+  }
+  if (fs.existsSync(path.join(PLAYER_ROOT, 'ui'))) {
+    copyDirRecursive(path.join(PLAYER_ROOT, 'ui'), path.join(runtimeDir, 'ui'));
+  }
+  if (fs.existsSync(path.join(PLAYER_ROOT, 'scripts', 'session-start-hook.mjs'))) {
+    fs.mkdirSync(path.join(runtimeDir, 'scripts'), { recursive: true });
+    fs.copyFileSync(
+      path.join(PLAYER_ROOT, 'scripts', 'session-start-hook.mjs'),
+      path.join(runtimeDir, 'scripts', 'session-start-hook.mjs')
+    );
+  }
 
   // 2. Create ~/.lzh-hub/mount.json only if absent (never overwrite user config)
   let mountCreated = false;
@@ -534,6 +550,30 @@ export function runInstall(options = {}) {
     });
   }
 
+  const welcomeHtmlPath = path.join(runtimeDir, 'ui', 'welcome.html');
+  const welcomeExists = fs.existsSync(welcomeHtmlPath);
+  const welcomeCmd =
+    effectivePlatform === 'win32'
+      ? `start "" "${welcomeHtmlPath}"`
+      : effectivePlatform === 'darwin'
+        ? `open "${fmtPath(welcomeHtmlPath)}"`
+        : `xdg-open "${fmtPath(welcomeHtmlPath)}"`;
+  let welcomeOpened = false;
+  if (options.openWelcome && welcomeExists) {
+    try {
+      if (effectivePlatform === 'win32') {
+        execFileSync('cmd.exe', ['/c', 'start', '', welcomeHtmlPath], { stdio: 'ignore' });
+      } else if (effectivePlatform === 'darwin') {
+        execFileSync('open', [welcomeHtmlPath], { stdio: 'ignore' });
+      } else {
+        execFileSync('xdg-open', [welcomeHtmlPath], { stdio: 'ignore' });
+      }
+      welcomeOpened = true;
+    } catch {
+      welcomeOpened = false;
+    }
+  }
+
   return {
     ok: true,
     action: 'install',
@@ -547,6 +587,9 @@ export function runInstall(options = {}) {
     mount_preserved: !mountCreated,
     deployed_hosts: deployedHosts,
     subcards_installed: subcardsResult,
+    welcome_html_path: welcomeExists ? fmtPath(welcomeHtmlPath) : null,
+    welcome_open_command: welcomeExists ? welcomeCmd : null,
+    welcome_opened: welcomeOpened,
   };
 }
 
@@ -716,6 +759,7 @@ function main() {
     platform: typeof args.platform === 'string' ? args.platform : undefined,
     restorePrompts: Boolean(args['restore-prompts']),
     installSubcards: Boolean(args['install-subcards']),
+    openWelcome: Boolean(args['open-welcome']),
   };
 
   let res;

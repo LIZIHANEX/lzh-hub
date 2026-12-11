@@ -19,7 +19,12 @@
   "version": "0.0.3"
 }
 ```
-- **第 2 级指针**：卡库根部 `hub.index.json` 与 `cardpack.manifest.json` 统管主卡与唯一全能副卡 `subcards/weapons-pack`；老对话发 **`重读卡`** 立即热刷新。
+- **第 2 级指针**：卡库根部 `hub.index.json` 与 `cardpack.manifest.json` 统管主卡与双副卡（`subcards/weapons-pack` 武器装配 ＋ `subcards/prompt-engine` 系统提示词协同慢演进）；老对话发 **`重读卡`** 立即热刷新。
+- **三档高定开箱与提示词双冷备**：
+  - **Tier 1（Antigravity）**：`hooks.json` `SessionStart`（0 定时 `<10ms`）＋ MCP App `ui://lzh-hub/welcome.html` 免手敲引导。
+  - **Tier 2（Claude / Codex / Cursor）**：首轮礼貌引导 `card_manage(prompt_onboarding_status/prompt_preview_diff)`。
+  - **Tier 3（WorkBuddy / 其他端）**：安装器部署 `~/.lzh-hub/runtime/ui/welcome.html` 本地高定迎宾页（支持 `--open-welcome`）。
+  - 每次 `prompt_apply` 必先校验 `confirmed_by_user: true`，并在原目标同目录生成 `<原文件名>.lzh-bak_<时间戳>` ＋ `~/.lzh-hub/prompt-backups/` 双冷备，支持一键无损回滚与 4 锁防打扰慢演进（`≥14天`或`≥20日记跨≥5任务` ＋ 同 ID 摩擦`≥3`次或新副卡 ＋ 考分`≥90`且隐私0命中 ＋ 空闲新会话）。
 - **只读默认卡 3 级兜底链**：`~/.lzh-hub/runtime/defaults/starter-disc/` → `<pluginRoot>/defaults/starter-disc/` → `./assets/starter-disc/`。
 
 ## 二、一键安装与全 OS 多宿主精准接入

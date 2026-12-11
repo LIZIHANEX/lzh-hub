@@ -1,0 +1,32 @@
+{
+  "schema_version": "lzh-subcard/0.0.3",
+  "id": "prompt-engine",
+  "name": "LZH 系统提示词协同进化副卡",
+  "version": "0.0.3",
+  "min_player_version": "0.0.3",
+  "mutability": "hybrid_methods_and_state",
+  "size_budget_mb": 0.5,
+  "partitions": {
+    "methods": {
+      "path": "methods/",
+      "mode": "readonly_versioned_assets",
+      "upgrade_policy": "replace_methods_never_overwrite_state",
+      "entries": [
+        "templates/",
+        "prompt_audit_rules.md",
+        "evolution_rubric.md"
+      ]
+    },
+    "state": {
+      "path": "state/",
+      "mode": "append_growable_10_20_30",
+      "naming_rule": "YYYYMMDD-HHMM_<device>_<slug>.md",
+      "slots": [
+        "signals",
+        "proposals",
+        "history"
+      ]
+    }
+  },
+  "updated_at": "2026-12-11T15:55:00+08:00"
+}

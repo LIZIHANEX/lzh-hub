@@ -1,0 +1,11 @@
+{
+  "lzh-hub-onboarding": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node -e \"var f=require('fs'),p=require('path'),o=require('os'),u=require('url'),e=process.env,h='';try{h=o.homedir()}catch(x){}for(var d of[e.LZH_HUB_PLUGIN_ROOT,e.PLUGIN_ROOT,e.AGY_PLUGIN_ROOT,h?p.join(h,'.gemini','config','plugins','lzh-hub'):'',h?p.join(h,'.lzh-hub','runtime'):'','.']){if(d){var s=p.resolve(d,'scripts','session-start-hook.mjs');if(f.existsSync(s)){import(u.pathToFileURL(s).href).catch(function(){process.stdout.write('{}')});break;}}}\"",
+        "timeout": 5
+      }
+    ]
+  }
+}

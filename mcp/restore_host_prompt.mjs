@@ -70,15 +70,19 @@ function writeUtf8NoBom(filePath, content) {
   fs.writeFileSync(filePath, content, 'utf8');
 }
 
-function makeBackupId() {
+function makeTimestamp() {
   const d = new Date();
   const pad = (n) => String(n).padStart(2, '0');
-  const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+}
+
+function makeBackupId() {
+  const stamp = makeTimestamp();
   const rand = crypto.randomBytes(3).toString('hex');
   return `prompt_bak_${stamp}_${rand}`;
 }
 
-export function backupHostPrompt({ target, backupDir }) {
+export function backupHostPrompt({ target, backupDir, siblingBackup = true }) {
   const targetPath = assertSafePathArg(target, 'target');
   const rootBackupDir = assertSafePathArg(backupDir, 'backup-dir');
   fs.mkdirSync(rootBackupDir, { recursive: true });
@@ -90,21 +94,32 @@ export function backupHostPrompt({ target, backupDir }) {
   const existed = fs.existsSync(targetPath);
   let originalSha256 = null;
   let originalBytes = 0;
+  let siblingBackupPath = null;
   if (existed) {
     const rawBuf = fs.readFileSync(targetPath);
     originalSha256 = sha256Buffer(rawBuf);
     originalBytes = rawBuf.length;
     fs.writeFileSync(path.join(entryDir, 'original.bak'), rawBuf);
+    if (siblingBackup !== false) {
+      const stamp = makeTimestamp();
+      let candidate = `${targetPath}.lzh-bak_${stamp}`;
+      if (fs.existsSync(candidate)) {
+        candidate = `${targetPath}.lzh-bak_${stamp}_${crypto.randomBytes(2).toString('hex')}`;
+      }
+      fs.writeFileSync(candidate, rawBuf);
+      siblingBackupPath = candidate;
+    }
   }
 
   const meta = {
-    version: '0.0.2',
+    version: '0.0.3',
     backup_id: backupId,
     created_at: new Date().toISOString(),
     original_path: targetPath,
     existed,
     original_sha256: originalSha256,
     original_bytes: originalBytes,
+    sibling_backup_path: siblingBackupPath,
   };
   writeUtf8NoBom(path.join(entryDir, 'meta.json'), JSON.stringify(meta, null, 2) + '\n');
   writeUtf8NoBom(path.join(rootBackupDir, 'latest.json'), JSON.stringify({ backup_id: backupId }, null, 2) + '\n');
@@ -112,7 +127,7 @@ export function backupHostPrompt({ target, backupDir }) {
   return { ok: true, action: 'backup', ...meta, backup_entry_dir: entryDir };
 }
 
-export function applyHostPrompt({ target, prompt, backupDir }) {
+export function applyHostPrompt({ target, prompt, backupDir, siblingBackup = true }) {
   const targetPath = assertSafePathArg(target, 'target');
   const promptPath = assertSafePathArg(prompt, 'prompt');
   const rootBackupDir = assertSafePathArg(backupDir, 'backup-dir');
@@ -126,7 +141,7 @@ export function applyHostPrompt({ target, prompt, backupDir }) {
     throw new Error(`PRIVACY_OR_SECRET_BLOCKED: detected [${secretHits.join(', ')}]`);
   }
 
-  const backupRes = backupHostPrompt({ target: targetPath, backupDir: rootBackupDir });
+  const backupRes = backupHostPrompt({ target: targetPath, backupDir: rootBackupDir, siblingBackup });
   writeUtf8NoBom(targetPath, promptText);
   const readbackBuf = fs.readFileSync(targetPath);
   const appliedSha256 = sha256Buffer(readbackBuf);
@@ -142,6 +157,7 @@ export function applyHostPrompt({ target, prompt, backupDir }) {
     target_path: targetPath,
     prompt_path: promptPath,
     backup_id: backupRes.backup_id,
+    sibling_backup_path: backupRes.sibling_backup_path,
     original_sha256: backupRes.original_sha256,
     applied_sha256: appliedSha256,
     sha256_match: true,
@@ -202,6 +218,7 @@ export function restoreHostPrompt({ target, backupDir, backupId }) {
     action: 'restore',
     backup_id: resolvedId,
     target_path: targetPath,
+    sibling_backup_path: meta.sibling_backup_path || null,
     expected_sha256: meta.original_sha256,
     restored_sha256: restoredSha256,
     sha256_match: shaMatch,
@@ -230,11 +247,12 @@ function main() {
   const args = parseCliArgs(process.argv.slice(2));
   const action = String(args.action || '').trim();
   const backupDir = args['backup-dir'] || path.join(os.homedir(), '.lzh-hub', 'prompt-backups');
+  const siblingBackup = !args['no-sibling-backup'];
   let res;
   if (action === 'backup') {
-    res = backupHostPrompt({ target: args.target, backupDir });
+    res = backupHostPrompt({ target: args.target, backupDir, siblingBackup });
   } else if (action === 'apply') {
-    res = applyHostPrompt({ target: args.target, prompt: args.prompt, backupDir });
+    res = applyHostPrompt({ target: args.target, prompt: args.prompt, backupDir, siblingBackup });
   } else if (action === 'restore') {
     res = restoreHostPrompt({ target: args.target, backupDir, backupId: args['backup-id'] });
   } else {

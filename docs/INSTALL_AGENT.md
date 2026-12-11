@@ -19,7 +19,7 @@
 > 1. 先检查本机目录与 Node 版本（需 Node ≥22；鸿蒙 PC 探测 `/data/storage/el1/bundle/libs/arm64/node/bin/node`，Android Termux/DSH Go 探测 `$PREFIX/bin/node`）。
 > 2. 从 `https://github.com/<RELEASE_OWNER>/lzh-hub/releases/tag/v0.0.3` 拉取 `01_lzh-hub-player-full-0.0.3.zip` 与 `RELEASE_SHA256SUMS.txt`，先核对 zip 的 **SHA-256 完全一致**后再解压到临时目录（装完清理临时文件）。
 > 3. 解压后先跑 `node scripts/installer.mjs --action status --json` 看探测结果，再执行对应系统安装命令：Windows 跑 `powershell -ExecutionPolicy Bypass -File .\install.ps1`，macOS / Linux / 鸿蒙 PC / Android `DSH Go` & Termux 跑 `sh ./install.sh`（若我要连个人 GitHub 私有仓，追加 `--github-repo <我的用户名>/<我的私有仓>`；若要同时把副卡技能装入宿主，追加 `--install-subcards`）。
-> 4. 安装完成后输出探测回执、各宿主落盘路径与冷备路径，再在当前目录测试 `card_read` 确认版本为 `0.0.3`。
+> 4. 安装完成后输出探测回执、各宿主落盘路径、冷备路径与本地高定迎宾页 `~/.lzh-hub/runtime/ui/welcome.html`（按需加 `--open-welcome` 打开），再在当前目录测试 `card_read` 确认版本为 `0.0.3` 与双副卡就绪。
 
 ---
 
