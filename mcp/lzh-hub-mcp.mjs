@@ -1109,6 +1109,17 @@ function buildCardToc(cardDir, vaultRoot = null) {
         return { id: stats.id, ver: stats.version, state: stats.state.entries_count };
       });
     }
+    const router15Path = path.join(vaultRoot, 'subcards', 'weapons-pack', 'methods', 'router_15.md');
+    if (fs.existsSync(router15Path)) {
+      toc.skill_routes = {
+        code: 'TDD+review',
+        ui: '+ui-ux-pro',
+        plan: 'yuheng+egm',
+        paper: 'write+cite+peer',
+        kb: 'cold:knowledge-base',
+        map: 'subcards/weapons-pack/methods/router_15.md',
+      };
+    }
   }
   return toc;
 }
@@ -2636,7 +2647,7 @@ function sliceModulePayload(moduleRel, fullContent, offset = 0, maxTotalJsonByte
   };
 }
 
-async function handleReadActiveCard(ctx, args = {}) {
+async function handleReadActiveCard(ctx, args = {}, opts = {}) {
   const indexPath = path.join(ctx.vaultRoot, 'hub.index.json');
   let hasVaultIndex = fs.existsSync(indexPath);
   let indexData = hasVaultIndex ? readJsonFile(indexPath) : null;
@@ -2799,14 +2810,15 @@ async function handleReadActiveCard(ctx, args = {}) {
     result.loaded_box = loadedBox;
     result.box_content = boxContent;
   }
+  const budgetCap = Math.max(0, 9600 - (Number(opts.budgetReserveBytes) || 0));
   const baseBytes = Buffer.byteLength(JSON.stringify(result), 'utf8');
-  let maxSummaryBytes = boxContent !== null ? 500 : Math.min(500, Math.max(0, 9600 - baseBytes - 24));
+  let maxSummaryBytes = boxContent !== null ? 500 : Math.min(500, Math.max(0, budgetCap - baseBytes - 24));
   let handoffSummary = extractHandoffSummary(cardDir, maxSummaryBytes);
   if (handoffSummary) {
     result.handoff_summary = handoffSummary;
     let totalBytes = Buffer.byteLength(JSON.stringify(result), 'utf8');
-    while (boxContent === null && totalBytes > 9600 && maxSummaryBytes > 0) {
-      const over = totalBytes - 9600;
+    while (boxContent === null && totalBytes > budgetCap && maxSummaryBytes > 0) {
+      const over = totalBytes - budgetCap;
       maxSummaryBytes = Math.max(0, maxSummaryBytes - Math.max(over + 8, 16));
       handoffSummary = maxSummaryBytes > 0 ? extractHandoffSummary(cardDir, maxSummaryBytes) : '';
       if (handoffSummary) {
@@ -2817,7 +2829,7 @@ async function handleReadActiveCard(ctx, args = {}) {
         break;
       }
     }
-    if (boxContent === null && Buffer.byteLength(JSON.stringify(result), 'utf8') > 9600) {
+    if (boxContent === null && Buffer.byteLength(JSON.stringify(result), 'utf8') > budgetCap) {
       delete result.handoff_summary;
     }
   }
@@ -5661,6 +5673,38 @@ async function handleDoctor(ctx, args = {}) {
     }
   }
 
+  const router15Path = path.join(ctx.vaultRoot, 'subcards', 'weapons-pack', 'methods', 'router_15.md');
+  const router15Exists = fs.existsSync(router15Path);
+  const router15Lines = router15Exists ? fs.readFileSync(router15Path, 'utf8').trimEnd().split(/\r?\n/).length : 0;
+  const wpSkillsDir = path.join(ctx.vaultRoot, 'subcards', 'weapons-pack', 'methods', 'skills');
+  const wpSkillsReadable =
+    fs.existsSync(wpSkillsDir) && fs.existsSync(path.join(wpSkillsDir, 'test-driven-development', 'SKILL.md'));
+  const skillRoutesObj = readPreview.card_toc?.skill_routes || null;
+  const skillRoutesBytes = skillRoutesObj ? Buffer.byteLength(JSON.stringify(skillRoutesObj), 'utf8') : 0;
+  const coldVaultDir = path.join(getLzhHubHomeDir(), 'skill-cold-vault');
+  let coldVaultStatus = 'not_initialized_optional';
+  let coldVaultTopSkills = 0;
+  let coldVaultSkillMdFiles = 0;
+  if (fs.existsSync(coldVaultDir) && fs.statSync(coldVaultDir).isDirectory()) {
+    for (const plugEntry of fs.readdirSync(coldVaultDir, { withFileTypes: true })) {
+      if (!plugEntry.isDirectory()) continue;
+      const skRoot = path.join(coldVaultDir, plugEntry.name, 'skills');
+      if (!fs.existsSync(skRoot) || !fs.statSync(skRoot).isDirectory()) continue;
+      for (const skEntry of fs.readdirSync(skRoot, { withFileTypes: true })) {
+        if (skEntry.isDirectory() && fs.existsSync(path.join(skRoot, skEntry.name, 'SKILL.md'))) {
+          coldVaultTopSkills += 1;
+        }
+      }
+    }
+    coldVaultSkillMdFiles = walkLocalPosixFiles(coldVaultDir).filter(
+      (f) => path.posix.basename(f.path) === 'SKILL.md'
+    ).length;
+    coldVaultStatus = coldVaultTopSkills > 0 ? 'ready' : 'empty';
+  }
+  const skillRoutingOk =
+    (!router15Exists || router15Lines <= 15) &&
+    (!skillRoutesObj || skillRoutesBytes <= 180);
+
   const state = readOnboardingState();
   const snoozeMs = state.snooze_until ? Date.parse(state.snooze_until) : 0;
   const snoozed = Number.isFinite(snoozeMs) && snoozeMs > Date.now();
@@ -5673,6 +5717,7 @@ async function handleDoctor(ctx, args = {}) {
     starterReadonly &&
     privacyHitsCount === 0 &&
     cardReadBytes <= 9600 &&
+    skillRoutingOk &&
     (subcardSummary.subcards.length === 0 || allSubcardsOk)
       ? 'HEALTHY'
       : 'WARN';
@@ -5686,6 +5731,20 @@ async function handleDoctor(ctx, args = {}) {
     tools_ok: toolsOk,
     eager_tool: 'card_read',
     tool_names: toolNames,
+    skill_routing: {
+      router_15_exists: router15Exists,
+      router_15_lines: router15Lines,
+      weapons_pack_skills_readable: wpSkillsReadable,
+      skill_routes_present: Boolean(skillRoutesObj),
+      skill_routes_bytes: skillRoutesBytes,
+      cold_vault_root: '~/.lzh-hub/skill-cold-vault',
+      cold_vault_status: coldVaultStatus,
+      cold_vault_skills_count: coldVaultTopSkills,
+      cold_vault_skill_md_files: coldVaultSkillMdFiles,
+      ...(coldVaultStatus === 'not_initialized_optional'
+        ? { cold_vault_hint: 'Optional cold vault not yet initialized; weapons-pack routes remain active.' }
+        : {}),
+    },
     hook: {
       configured: hookConfigured,
       protocol: 'antigravity_injectSteps_with_claude_fallback',
@@ -6057,10 +6116,14 @@ export async function dispatchToolCall(name, args = {}) {
   const resolvedName = alias ? alias.tool : name;
   const resolvedArgs = alias ? { ...args, ...alias.patch } : args;
 
+  const aliasReserveBytes = alias
+    ? Buffer.byteLength(JSON.stringify({ deprecated_alias: { called: name, replacement: resolvedName } }), 'utf8')
+    : 0;
+
   let res;
   switch (resolvedName) {
     case 'card_read':
-      res = await handleReadActiveCard(ctx, resolvedArgs);
+      res = await handleReadActiveCard(ctx, resolvedArgs, { budgetReserveBytes: aliasReserveBytes });
       break;
     case 'card_search':
       res = handleCardSearch(ctx, resolvedArgs);
