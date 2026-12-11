@@ -5619,6 +5619,42 @@ async function handleDoctor(ctx, args = {}) {
     }
   }
 
+  // 2b. Stop gatekeeper hook protocol & execution latency
+  const stopHookScriptPath = path.join(pluginRoot, 'scripts', 'stop-gatekeeper-hook.mjs');
+  const stopHookScriptExists = fs.existsSync(stopHookScriptPath);
+  let stopHookInJson = false;
+  if (fs.existsSync(hooksJsonPath)) {
+    try {
+      const hooksObj = readJsonFile(hooksJsonPath);
+      stopHookInJson = Boolean(hooksObj?.['lzh-hub-gatekeeper']?.Stop?.[0]?.command);
+    } catch {
+      stopHookInJson = false;
+    }
+  }
+  const stopHookConfigured = stopHookInJson && stopHookScriptExists;
+  let stopHookElapsedMs = null;
+  let stopHookSchemaValid = false;
+  if (stopHookConfigured && args.probe_hook !== false) {
+    const sht0 = Date.now();
+    try {
+      const stopOut = execFileSync(
+        process.execPath,
+        [stopHookScriptPath],
+        {
+          input: '',
+          env: { ...process.env, LZH_HUB_PLUGIN_ROOT: pluginRoot },
+          encoding: 'utf8',
+          timeout: 2000,
+        }
+      );
+      stopHookElapsedMs = Date.now() - sht0;
+      stopHookSchemaValid = String(stopOut || '').trim() === '{}';
+    } catch {
+      stopHookElapsedMs = Date.now() - sht0;
+      stopHookSchemaValid = false;
+    }
+  }
+
   // 3. Host prompt priority probing (P1-3)
   const primaryProbe = resolveHostPromptInfo({ host: args.host || 'antigravity', target_path: args.target_path });
   const hostProbes = {
@@ -5731,6 +5767,8 @@ async function handleDoctor(ctx, args = {}) {
   const overallStatus =
     toolsOk &&
     hookConfigured &&
+    stopHookConfigured &&
+    (args.probe_hook === false || stopHookSchemaValid) &&
     starterReadonly &&
     privacyHitsCount === 0 &&
     cardReadBytes <= 9600 &&
@@ -5768,6 +5806,12 @@ async function handleDoctor(ctx, args = {}) {
       protocol: 'antigravity_injectSteps_with_claude_fallback',
       elapsed_ms: hookElapsedMs,
       schema_valid: hookSchemaValid,
+    },
+    stop_gatekeeper_hook: {
+      configured: stopHookConfigured,
+      script_exists: stopHookScriptExists,
+      elapsed_ms: stopHookElapsedMs,
+      schema_valid: stopHookSchemaValid,
     },
     target_path: primaryProbe.target_path,
     target_exists: primaryProbe.target_exists,

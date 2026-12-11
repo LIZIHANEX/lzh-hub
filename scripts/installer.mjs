@@ -482,12 +482,14 @@ export function runInstall(options = {}) {
   if (fs.existsSync(path.join(PLAYER_ROOT, 'ui'))) {
     copyDirRecursive(path.join(PLAYER_ROOT, 'ui'), path.join(runtimeDir, 'ui'));
   }
-  if (fs.existsSync(path.join(PLAYER_ROOT, 'scripts', 'session-start-hook.mjs'))) {
-    fs.mkdirSync(path.join(runtimeDir, 'scripts'), { recursive: true });
-    fs.copyFileSync(
-      path.join(PLAYER_ROOT, 'scripts', 'session-start-hook.mjs'),
-      path.join(runtimeDir, 'scripts', 'session-start-hook.mjs')
-    );
+  for (const hookScript of ['session-start-hook.mjs', 'stop-gatekeeper-hook.mjs']) {
+    if (fs.existsSync(path.join(PLAYER_ROOT, 'scripts', hookScript))) {
+      fs.mkdirSync(path.join(runtimeDir, 'scripts'), { recursive: true });
+      fs.copyFileSync(
+        path.join(PLAYER_ROOT, 'scripts', hookScript),
+        path.join(runtimeDir, 'scripts', hookScript)
+      );
+    }
   }
 
   // 2. Create ~/.lzh-hub/mount.json only if absent (never overwrite user config)

@@ -21,6 +21,7 @@ description: "【技能｜个人卡】触发：用户输入 /lzh-hub、要求挂
 - **15 行按需技能路由（三阶段渐进式披露）**：先按中文分类触发词命中，再读目标技能 `SKILL.md` 主流程，最后按需单读 `references/`；未装对应技能的跨端宿主自动优雅跳过，严禁一次并行加载无关技能（路由表见副卡 `subcards/weapons-pack/methods/router_15.md` 或主卡 `dossier/playbook_sop.md`）。
 - **本地 BM25＋云端 `INDEX.md` 双轨检索**：本地优先调 `card_search`（覆盖 7 分区＋副卡 `subcards/*/state/*.md`，默认过滤 `superseded`）再用 `card_read(module=...)` 按需读温/冷模块；云端无 MCP 宿主先读卡根 `INDEX.md`（≤60 行）精准定位文件。
 - **交互口径**：选项一律用数字 `1/2/3`；仅不可逆落盘、切卡转正、推仓或改全局配置须用户单独回「好」。
+- **交付前独立终审**：说 **`交前审`** 或 **`跑赛博审`** 随时召唤 `cyber-lzh-gatekeeper`；重大改动/推送未审由 `Stop` Hook 在协议层硬拦截。
 
 ## 三、挂盘四步流与强制动态回执
 本地调 `card_sync(action="pull")` / `card_read`（纯文字宿主按同序读文件，无 `gh` 走原生 `fetch()`；手机/低带宽可传 `skip_subcard_methods: true` 跳过 `methods/` 仅拉主卡＋`state/`）：
@@ -32,7 +33,7 @@ description: "【技能｜个人卡】触发：用户输入 /lzh-hub、要求挂
 
 ## 四、7 个甜点工具 ＋ 2 个本地脚本
 - **7 MCP 工具**（兼容旧 11 名静默别名）：`card_read`（热载+按需模块含 `subcards/`）、`card_search`（7 分区+副卡 `state/` BM25）、`card_manage`（`list/switch/create/migrate/list_subcards/inspect_subcard/doctor` ＋ `ui://lzh-hub/welcome.html` ＋ 提示词协同 `prompt_*`）、`card_log`（`timeline/handoff/module/subcard_state`）、`card_sync`、`card_distill`、`card_exam`。
-- **2 本地脚本 ＋ 开箱 Hook**：`ingest_materials.mjs`（四级脱敏+标题树切片）、`restore_host_prompt.mjs`（原路径 `.lzh-bak_*` ＋ `~/.lzh-hub/prompt-backups/` 双冷备一键回滚）、`session-start-hook.mjs`（0 定时首次开箱/4 锁轻提醒）。
+- **2 本地脚本 ＋ 双 Hook**：`ingest_materials.mjs`（四级脱敏+标题树切片）、`restore_host_prompt.mjs`（原路径 `.lzh-bak_*` ＋ `~/.lzh-hub/prompt-backups/` 双冷备一键回滚）、`session-start-hook.mjs`（0 定时开箱/4 锁轻提醒）、`stop-gatekeeper-hook.mjs`（重大改动/推送未审 `Stop` 硬拦截）。
 
 | 场景 | 按需读取路径 |
 |---|---|
