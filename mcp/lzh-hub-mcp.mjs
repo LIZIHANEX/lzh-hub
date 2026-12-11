@@ -168,57 +168,57 @@ function stripHashesAndGenericUuidsForNumericPii(text) {
     .replace(/(?<![A-Za-z0-9_])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![A-Za-z0-9_])/gi, ' [UUID] ');
 }
 
+const PRIVACY_SCAN_RULES = [
+  { name: 'github_token', re: /(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/ },
+  { name: 'api_sk_token', re: /(?<![A-Za-z0-9])sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b/ },
+  { name: 'aws_access_key', re: /(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}\b/ },
+  { name: 'private_key_block', re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
+  {
+    name: 'explicit_secret_assignment',
+    re: /(?:api[_-]?key|secret[_-]?key|access[_-]?token|client[_-]?secret|password|passwd|auth[_-]?token|密钥|秘钥|令牌|密码|口令)\s*[:=：]\s*(?!YOUR_[A-Z0-9_]+|os\.getenv|args\.[a-z_]+|Optional\[)[A-Za-z0-9_\-./+]{8,}/i,
+  },
+  {
+    name: 'cn_id_card',
+    re: /(?<![A-Za-z0-9_])[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[0-9Xx](?![A-Za-z0-9_])/,
+    useNumericSrc: true,
+  },
+  {
+    name: 'cn_mobile',
+    re: /(?<![A-Za-z0-9_])(?:\+?86[-\s]?)?1[3-9]\d{9}(?![A-Za-z0-9_])/,
+    useNumericSrc: true,
+  },
+  {
+    name: 'explicit_personal_pii',
+    re: /(?:身份证号?|护照号|家庭住址|门牌号|学号|家人姓名|父母姓名)\s*[:=：]\s*\S+/,
+  },
+  {
+    name: 'hw_uuid_or_guid',
+    re: /(?:ProductUUID|MachineGuid)\s*[:=：]\s*[`']?(?=[A-Za-z0-9-]*\d)[A-Za-z0-9-]{8,64}[`']?|(?<![A-Za-z0-9_])[`']?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}[`']?\s*[（(][^）)\n]{0,20}(?:ProductUUID|MachineGuid|UUID)[^）)\n]{0,20}[）)]/i,
+  },
+  {
+    name: 'hw_serial_number',
+    re: /(?:BIOS\s*Serial|BIOSSerial|IdentifyingNumber|主板序列号|硬盘序列号|Disk\s*\d*\s*序列号|OS\s*序列号|OSSerial|机器识别号)(?:[（(][^）)\n]{0,40}[）)])?\s*[:=：]\s*[`']?[A-Za-z0-9._-]{6,64}[`']?|BIOS(?:\/机器识别号)?(?:[（(][^）)\n]{0,40}[）)])\s*[:=：]\s*[`']?[A-Za-z0-9._-]{6,64}[`']?|(?:(?:BIOS|主板|硬盘|磁盘|OS|系统|产品|设备|Product|Motherboard|Disk|Drive)[^\n:：]{0,12})?序列号\s*[:=：\s]\s*[`']?(?=[A-Za-z0-9._-]*\d)[A-Za-z0-9._-]{6,64}[`']?|(?<![A-Za-z0-9_])[`']?(?=[A-Za-z0-9-]*\d)[A-Za-z0-9-]{8,32}[`']?\s*[（(][^）)\n]{0,24}(?:BIOS|机器识别号|主板|序列号|OSSerial|IdentifyingNumber)[^）)\n]{0,20}[）)]|(?<![A-Za-z0-9_])\d{5}-\d{5}-\d{5}-[A-Za-z0-9]{5}(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])(?:[0-9A-Fa-f]{4}_){3,7}[0-9A-Fa-f]{4}\.?(?![A-Za-z0-9_])/i,
+  },
+  {
+    name: 'network_mac_address',
+    re: /(?<![A-Za-z0-9_:-])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![A-Za-z0-9_:-])/,
+  },
+  {
+    name: 'tencent_cos_bucket',
+    re: /(?<![A-Za-z0-9_])(?:[A-Za-z0-9_]+-)?1313\d{6}(?![A-Za-z0-9_])/,
+  },
+  {
+    name: 'credential_filename',
+    re: /(?<![A-Za-z0-9_])(?:SecretKey\.csv|\.sediment-cos\.env|新建子用户信息\.csv|官方key\.txt|咸鱼key\.txt|阿里云百炼免费api\.csv|[A-Za-z0-9_.-]*secret[_-]?key\.(?:csv|env|txt)|\.[A-Za-z0-9_-]*cos\.env)(?![A-Za-z0-9_])/i,
+  },
+];
+
 export function scanPrivacyAndSecrets(text) {
   const src = String(text ?? '');
   const numericPiiSrc = stripHashesAndGenericUuidsForNumericPii(src);
-  const rules = [
-    { name: 'github_token', re: /(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/ },
-    { name: 'api_sk_token', re: /(?<![A-Za-z0-9])sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b/ },
-    { name: 'aws_access_key', re: /(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}\b/ },
-    { name: 'private_key_block', re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
-    {
-      name: 'explicit_secret_assignment',
-      re: /(?:api[_-]?key|secret[_-]?key|access[_-]?token|client[_-]?secret|password|passwd|auth[_-]?token|密钥|秘钥|令牌|密码|口令)\s*[:=：]\s*(?!YOUR_[A-Z0-9_]+|os\.getenv|args\.[a-z_]+|Optional\[)[A-Za-z0-9_\-./+]{8,}/i,
-    },
-    {
-      name: 'cn_id_card',
-      re: /(?<![A-Za-z0-9_])[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[0-9Xx](?![A-Za-z0-9_])/,
-      target: numericPiiSrc,
-    },
-    {
-      name: 'cn_mobile',
-      re: /(?<![A-Za-z0-9_])(?:\+?86[-\s]?)?1[3-9]\d{9}(?![A-Za-z0-9_])/,
-      target: numericPiiSrc,
-    },
-    {
-      name: 'explicit_personal_pii',
-      re: /(?:身份证号?|护照号|家庭住址|门牌号|学号|家人姓名|父母姓名)\s*[:=：]\s*\S+/,
-    },
-    // Tier-3: Hardware & Cloud Unique Identifiers
-    {
-      name: 'hw_uuid_or_guid',
-      re: /(?:ProductUUID|MachineGuid)\s*[:=：]\s*[`']?(?=[A-Za-z0-9-]*\d)[A-Za-z0-9-]{8,64}[`']?|(?<![A-Za-z0-9_])[`']?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}[`']?\s*[（(][^）)\n]{0,20}(?:ProductUUID|MachineGuid|UUID)[^）)\n]{0,20}[）)]/i,
-    },
-    {
-      name: 'hw_serial_number',
-      re: /(?:BIOS\s*Serial|BIOSSerial|IdentifyingNumber|主板序列号|硬盘序列号|Disk\s*\d*\s*序列号|OS\s*序列号|OSSerial|机器识别号)(?:[（(][^）)\n]{0,40}[）)])?\s*[:=：]\s*[`']?[A-Za-z0-9._-]{6,64}[`']?|BIOS(?:\/机器识别号)?(?:[（(][^）)\n]{0,40}[）)])\s*[:=：]\s*[`']?[A-Za-z0-9._-]{6,64}[`']?|(?:(?:BIOS|主板|硬盘|磁盘|OS|系统|产品|设备|Product|Motherboard|Disk|Drive)[^\n:：]{0,12})?序列号\s*[:=：\s]\s*[`']?(?=[A-Za-z0-9._-]*\d)[A-Za-z0-9._-]{6,64}[`']?|(?<![A-Za-z0-9_])[`']?(?=[A-Za-z0-9-]*\d)[A-Za-z0-9-]{8,32}[`']?\s*[（(][^）)\n]{0,24}(?:BIOS|机器识别号|主板|序列号|OSSerial|IdentifyingNumber)[^）)\n]{0,20}[）)]|(?<![A-Za-z0-9_])\d{5}-\d{5}-\d{5}-[A-Za-z0-9]{5}(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])(?:[0-9A-Fa-f]{4}_){3,7}[0-9A-Fa-f]{4}\.?(?![A-Za-z0-9_])/i,
-    },
-    {
-      name: 'network_mac_address',
-      re: /(?<![A-Za-z0-9_:-])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![A-Za-z0-9_:-])/,
-    },
-    {
-      name: 'tencent_cos_bucket',
-      re: /(?<![A-Za-z0-9_])(?:[A-Za-z0-9_]+-)?1313\d{6}(?![A-Za-z0-9_])/,
-    },
-    {
-      name: 'credential_filename',
-      re: /(?<![A-Za-z0-9_])(?:SecretKey\.csv|\.sediment-cos\.env|新建子用户信息\.csv|官方key\.txt|咸鱼key\.txt|阿里云百炼免费api\.csv|[A-Za-z0-9_.-]*secret[_-]?key\.(?:csv|env|txt)|\.[A-Za-z0-9_-]*cos\.env)(?![A-Za-z0-9_])/i,
-    },
-  ];
   const hits = [];
-  for (const rule of rules) {
-    if (rule.re.test(rule.target ?? src)) {
+  for (const rule of PRIVACY_SCAN_RULES) {
+    if (rule.re.test(rule.useNumericSrc ? numericPiiSrc : src)) {
       hits.push(rule.name);
     }
   }
@@ -1113,10 +1113,11 @@ function buildCardToc(cardDir, vaultRoot = null) {
     if (fs.existsSync(router15Path)) {
       toc.skill_routes = {
         code: 'TDD+review',
-        ui: '+ui-ux-pro',
+        ui: '+ui-ux',
         plan: 'yuheng+egm',
         paper: 'write+cite+peer',
-        kb: 'cold:knowledge-base',
+        kb: 'cold:kb',
+        gate: 'cyber-lzh-gatekeeper',
         map: 'subcards/weapons-pack/methods/router_15.md',
       };
     }
@@ -5625,18 +5626,26 @@ async function handleDoctor(ctx, args = {}) {
     workbuddy: resolveHostPromptInfo({ host: 'workbuddy' }),
   };
 
-  // 4. Main card + dual subcards sizes & integrity
+  // 4+7. Main card + dual subcards sizes & Tier-0~3 privacy scan (single pass for activeCardDir)
   const indexPath = path.join(ctx.vaultRoot, 'hub.index.json');
   const indexData = fs.existsSync(indexPath) ? readJsonFile(indexPath) : null;
   const activeCardId = indexData?.active_card || 'starter-disc';
   const activeCardDir =
     activeCardId === 'starter-disc' ? ctx.starterDir : path.join(ctx.vaultRoot, 'cards', activeCardId);
   let mainCardBytes = 0;
+  let privacyHitsCount = 0;
+  let privacyScannedFiles = 0;
+  const binaryExts = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.zip', '.pdf', '.ico']);
   if (fs.existsSync(activeCardDir)) {
     for (const f of walkLocalPosixFiles(activeCardDir)) {
       const fp = path.join(activeCardDir, ...f.path.split('/'));
       try {
         mainCardBytes += fs.statSync(fp).size;
+        if (!binaryExts.has(path.extname(fp).toLowerCase())) {
+          const txt = fs.readFileSync(fp, 'utf8');
+          privacyScannedFiles += 1;
+          if (scanPrivacyAndSecrets(txt).length > 0) privacyHitsCount += 1;
+        }
       } catch {}
     }
   }
@@ -5658,17 +5667,17 @@ async function handleDoctor(ctx, args = {}) {
   const countDirsOrFiles = (d) =>
     fs.existsSync(d) ? fs.readdirSync(d).filter((n) => n.toLowerCase() !== 'readme.md').length : 0;
 
-  // 7. Tier-0~3 privacy scan across active card & subcards
-  let privacyHitsCount = 0;
-  let privacyScannedFiles = 0;
-  const scanDirs = [activeCardDir, path.join(ctx.vaultRoot, 'subcards')].filter((d) => fs.existsSync(d));
-  for (const sd of scanDirs) {
-    for (const item of walkLocalPosixFiles(sd)) {
-      const fp = path.join(sd, ...item.path.split('/'));
+  // 7b. Tier-0~3 privacy scan across subcards
+  const subcardsDir = path.join(ctx.vaultRoot, 'subcards');
+  if (fs.existsSync(subcardsDir)) {
+    for (const item of walkLocalPosixFiles(subcardsDir)) {
+      const fp = path.join(subcardsDir, ...item.path.split('/'));
       try {
-        const txt = fs.readFileSync(fp, 'utf8');
-        privacyScannedFiles += 1;
-        if (scanPrivacyAndSecrets(txt).length > 0) privacyHitsCount += 1;
+        if (!binaryExts.has(path.extname(fp).toLowerCase())) {
+          const txt = fs.readFileSync(fp, 'utf8');
+          privacyScannedFiles += 1;
+          if (scanPrivacyAndSecrets(txt).length > 0) privacyHitsCount += 1;
+        }
       } catch {}
     }
   }
@@ -5679,6 +5688,8 @@ async function handleDoctor(ctx, args = {}) {
   const wpSkillsDir = path.join(ctx.vaultRoot, 'subcards', 'weapons-pack', 'methods', 'skills');
   const wpSkillsReadable =
     fs.existsSync(wpSkillsDir) && fs.existsSync(path.join(wpSkillsDir, 'test-driven-development', 'SKILL.md'));
+  const gatekeeperExists =
+    fs.existsSync(wpSkillsDir) && fs.existsSync(path.join(wpSkillsDir, 'cyber-lzh-gatekeeper', 'SKILL.md'));
   const skillRoutesObj = readPreview.card_toc?.skill_routes || null;
   const skillRoutesBytes = skillRoutesObj ? Buffer.byteLength(JSON.stringify(skillRoutesObj), 'utf8') : 0;
   const coldVaultDir = path.join(getLzhHubHomeDir(), 'skill-cold-vault');
@@ -5696,9 +5707,15 @@ async function handleDoctor(ctx, args = {}) {
         }
       }
     }
-    coldVaultSkillMdFiles = walkLocalPosixFiles(coldVaultDir).filter(
-      (f) => path.posix.basename(f.path) === 'SKILL.md'
-    ).length;
+    const countSkillMd = (dir) => {
+      let n = 0;
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (ent.isDirectory()) n += countSkillMd(path.join(dir, ent.name));
+        else if (ent.isFile() && ent.name === 'SKILL.md') n += 1;
+      }
+      return n;
+    };
+    coldVaultSkillMdFiles = countSkillMd(coldVaultDir);
     coldVaultStatus = coldVaultTopSkills > 0 ? 'ready' : 'empty';
   }
   const skillRoutingOk =
@@ -5735,6 +5752,7 @@ async function handleDoctor(ctx, args = {}) {
       router_15_exists: router15Exists,
       router_15_lines: router15Lines,
       weapons_pack_skills_readable: wpSkillsReadable,
+      cyber_lzh_gatekeeper_exists: gatekeeperExists,
       skill_routes_present: Boolean(skillRoutesObj),
       skill_routes_bytes: skillRoutesBytes,
       cold_vault_root: '~/.lzh-hub/skill-cold-vault',
