@@ -60,31 +60,67 @@ function parseStdinObject(rawText) {
   return null;
 }
 
-function readCurrentTurnSlice(transcriptPath) {
-  if (!transcriptPath || typeof transcriptPath !== 'string') return '';
+const WRITE_TOOL_RE =
+  /^(?:write_file|edit_file|apply_edits|mcp_agy-fast_fast_apply_edits|fast_apply_edits|replace_file_content|multi_replace_file_content)$/;
+const PUSH_CMD_RE = /\bgit\s+push\b|\bgh\s+release\b|\bpush_dual_repos\b/i;
+const LINE_VERDICT_RE = /^\s*VERDICT:\s*(?:PASS|UNRESOLVED)\b/m;
+const SUBAGENT_VERDICT_RE = /(?:^|\n|\bcontent=)\s*VERDICT:\s*(?:PASS|UNRESOLVED)\b/m;
+const ACTION_PUSH_RE = /"action"\s*:\s*"push"|'action'\s*:\s*'push'|\baction\s*[:=]\s*["']?push["']?/i;
+
+function isUserEvent(obj) {
+  return (
+    obj.type === 'USER_INPUT' ||
+    obj.source === 'USER_EXPLICIT' ||
+    obj.role === 'user' ||
+    obj.type === 'user' ||
+    obj.sender === 'user'
+  );
+}
+
+function isAssistantEvent(obj) {
+  return obj.type === 'PLANNER_RESPONSE' || obj.role === 'assistant';
+}
+
+function readCurrentTurnEvents(transcriptPath) {
+  if (!transcriptPath || typeof transcriptPath !== 'string') return [];
   let fd = null;
   try {
-    if (!fs.existsSync(transcriptPath)) return '';
+    if (!fs.existsSync(transcriptPath)) return [];
     fd = fs.openSync(transcriptPath, 'r');
     const stat = fs.fstatSync(fd);
-    if (!stat.isFile() || stat.size <= 0) return '';
+    if (!stat.isFile() || stat.size <= 0) return [];
     const readSize = Math.min(stat.size, MAX_TAIL_BYTES);
     const offset = Math.max(0, stat.size - readSize);
     const buf = Buffer.allocUnsafe(readSize);
     const bytesRead = fs.readSync(fd, buf, 0, readSize, offset);
     const tailText = buf.slice(0, bytesRead).toString('utf8');
     const lines = tailText.split(/\r?\n/);
+    if (offset > 0 && lines.length > 0) {
+      lines.shift();
+    }
+    const events = [];
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          events.push(parsed);
+        }
+      } catch {
+        continue;
+      }
+    }
     let lastUserIdx = -1;
-    const userMarkerRe = /["'](?:role|type|sender)["']\s*:\s*["']user["']/i;
-    for (let i = lines.length - 1; i >= 0; i--) {
-      if (userMarkerRe.test(lines[i])) {
+    for (let i = events.length - 1; i >= 0; i--) {
+      if (isUserEvent(events[i])) {
         lastUserIdx = i;
         break;
       }
     }
-    return (lastUserIdx >= 0 ? lines.slice(lastUserIdx) : lines).join('\n');
+    return lastUserIdx >= 0 ? events.slice(lastUserIdx) : events;
   } catch {
-    return '';
+    return [];
   } finally {
     if (fd !== null) {
       try {
@@ -94,6 +130,71 @@ function readCurrentTurnSlice(transcriptPath) {
       }
     }
   }
+}
+
+function hasValidVerdict(currentTurnEvents) {
+  for (const obj of currentTurnEvents) {
+    if (obj.type === 'GENERIC' || isUserEvent(obj)) continue;
+    const content = typeof obj.content === 'string' ? obj.content : '';
+    if (!content) continue;
+    if (isAssistantEvent(obj)) {
+      if (LINE_VERDICT_RE.test(content)) return true;
+    } else if (obj.type === 'SYSTEM_MESSAGE') {
+      const senderMatch = content.match(/\bsender=([^\s\r\n]+)/i);
+      if (senderMatch && senderMatch[1].toLowerCase() !== 'system') {
+        if (SUBAGENT_VERDICT_RE.test(content)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function stringifyArgs(raw) {
+  if (typeof raw === 'string') return raw;
+  try {
+    return JSON.stringify(raw ?? '');
+  } catch {
+    return '';
+  }
+}
+
+function inspectTurnActions(currentTurnEvents) {
+  let writeToolCount = 0;
+  let triggerByPush = false;
+
+  const inspectToolCall = (tc) => {
+    if (!tc || typeof tc !== 'object') return;
+    const name = String(tc.name || tc.tool || tc.toolName || '');
+    const argsStr = stringifyArgs(tc.args ?? tc.arguments ?? tc.input ?? tc.command ?? '').replace(/\\"/g, '"');
+    if (WRITE_TOOL_RE.test(name)) {
+      writeToolCount += 1;
+    }
+    if (name === 'run_command' || name === 'mcp_agy-fast_fast_run_checks') {
+      if (PUSH_CMD_RE.test(argsStr)) triggerByPush = true;
+    } else if (/card_sync/i.test(name) || name === 'call_mcp_tool') {
+      if (/card_sync/i.test(`${name} ${argsStr}`) && ACTION_PUSH_RE.test(argsStr)) {
+        triggerByPush = true;
+      }
+    }
+  };
+
+  for (const obj of currentTurnEvents) {
+    if (!isAssistantEvent(obj)) continue;
+    if (Array.isArray(obj.tool_calls)) {
+      for (const tc of obj.tool_calls) inspectToolCall(tc);
+    }
+    if (obj.tool_call && typeof obj.tool_call === 'object') {
+      inspectToolCall(obj.tool_call);
+    }
+    const compatName = String(obj.tool || obj.toolName || '');
+    if (compatName) {
+      inspectToolCall({ name: compatName, args: obj.args ?? obj.arguments ?? obj.command ?? '' });
+    } else if (typeof obj.command === 'string' && PUSH_CMD_RE.test(obj.command)) {
+      triggerByPush = true;
+    }
+  }
+
+  return { writeToolCount, triggerByPush };
 }
 
 async function run() {
@@ -120,30 +221,15 @@ async function run() {
   }
 
   const lastUserInput = typeof stdinObj.lastUserInput === 'string' ? stdinObj.lastUserInput : '';
-  const turnSlice = readCurrentTurnSlice(stdinObj.transcriptPath);
+  const currentTurnEvents = readCurrentTurnEvents(stdinObj.transcriptPath);
 
-  if (/\bVERDICT:\s*(?:PASS|UNRESOLVED)\b/.test(turnSlice)) {
+  if (hasValidVerdict(currentTurnEvents)) {
     process.stdout.write('{}');
     return;
   }
 
   const triggerByUser = /(?:^|\s)\/goal(?:\s|$)|交前审|跑赛博审|赛博盘主/.test(lastUserInput);
-
-  let writeToolCount = 0;
-  const writeToolRe = /\b(?:write_file|edit_file|apply_edits|fast_apply_edits|replace_file_content|multi_replace_file_content)\b/;
-  if (turnSlice) {
-    for (const line of turnSlice.split(/\r?\n/)) {
-      if (writeToolRe.test(line)) {
-        writeToolCount += 1;
-        if (writeToolCount >= 3) break;
-      }
-    }
-  }
-
-  const triggerByPush =
-    /\bgit\s+push\b|\bgh\s+release\b|\bpush_dual_repos\b|card_sync[^\r\n]*["']push["']|["']action["']\s*:\s*["']push["']/i.test(
-      turnSlice
-    );
+  const { writeToolCount, triggerByPush } = inspectTurnActions(currentTurnEvents);
 
   if (triggerByUser || writeToolCount >= 3 || triggerByPush) {
     process.stdout.write(JSON.stringify({ decision: 'continue', reason: BLOCK_REASON }));
