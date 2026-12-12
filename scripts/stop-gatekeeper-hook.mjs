@@ -132,21 +132,30 @@ function readCurrentTurnEvents(transcriptPath) {
   }
 }
 
-function hasValidVerdict(currentTurnEvents) {
-  for (const obj of currentTurnEvents) {
-    if (obj.type === 'GENERIC' || isUserEvent(obj)) continue;
-    const content = typeof obj.content === 'string' ? obj.content : '';
-    if (!content) continue;
-    if (isAssistantEvent(obj)) {
-      if (LINE_VERDICT_RE.test(content)) return true;
-    } else if (obj.type === 'SYSTEM_MESSAGE') {
-      const senderMatch = content.match(/\bsender=([^\s\r\n]+)/i);
-      if (senderMatch && senderMatch[1].toLowerCase() !== 'system') {
-        if (SUBAGENT_VERDICT_RE.test(content)) return true;
-      }
+function isValidVerdictEvent(obj) {
+  if (!obj || obj.type === 'GENERIC' || isUserEvent(obj)) return false;
+  const content = typeof obj.content === 'string' ? obj.content : '';
+  if (!content) return false;
+  if (isAssistantEvent(obj)) {
+    return LINE_VERDICT_RE.test(content);
+  }
+  if (obj.type === 'SYSTEM_MESSAGE') {
+    const senderMatch = content.match(/\bsender=([^\s\r\n]+)/i);
+    if (senderMatch && senderMatch[1].toLowerCase() !== 'system') {
+      return SUBAGENT_VERDICT_RE.test(content);
     }
   }
   return false;
+}
+
+function findLastVerdictIndex(currentTurnEvents) {
+  let lastIdx = -1;
+  for (let i = 0; i < currentTurnEvents.length; i += 1) {
+    if (isValidVerdictEvent(currentTurnEvents[i])) {
+      lastIdx = i;
+    }
+  }
+  return lastIdx;
 }
 
 function stringifyArgs(raw) {
@@ -158,6 +167,24 @@ function stringifyArgs(raw) {
   }
 }
 
+const BATCH_APPLY_EDITS_RE = /^(?:apply_edits|mcp_agy-fast_fast_apply_edits|fast_apply_edits)$/;
+
+function countWriteToolDelta(name, rawArgs) {
+  if (!BATCH_APPLY_EDITS_RE.test(name)) return 1;
+  let parsed = rawArgs;
+  if (typeof parsed === 'string') {
+    try {
+      parsed = JSON.parse(parsed);
+    } catch {
+      parsed = null;
+    }
+  }
+  if (parsed && typeof parsed === 'object' && Array.isArray(parsed.edits) && parsed.edits.length > 0) {
+    return parsed.edits.length;
+  }
+  return 1;
+}
+
 function inspectTurnActions(currentTurnEvents) {
   let writeToolCount = 0;
   let triggerByPush = false;
@@ -165,9 +192,10 @@ function inspectTurnActions(currentTurnEvents) {
   const inspectToolCall = (tc) => {
     if (!tc || typeof tc !== 'object') return;
     const name = String(tc.name || tc.tool || tc.toolName || '');
-    const argsStr = stringifyArgs(tc.args ?? tc.arguments ?? tc.input ?? tc.command ?? '').replace(/\\"/g, '"');
+    const rawArgs = tc.args ?? tc.arguments ?? tc.input ?? tc.command ?? '';
+    const argsStr = stringifyArgs(rawArgs).replace(/\\"/g, '"');
     if (WRITE_TOOL_RE.test(name)) {
-      writeToolCount += 1;
+      writeToolCount += countWriteToolDelta(name, rawArgs);
     }
     if (name === 'run_command' || name === 'mcp_agy-fast_fast_run_checks') {
       if (PUSH_CMD_RE.test(argsStr)) triggerByPush = true;
@@ -222,8 +250,16 @@ async function run() {
 
   const lastUserInput = typeof stdinObj.lastUserInput === 'string' ? stdinObj.lastUserInput : '';
   const currentTurnEvents = readCurrentTurnEvents(stdinObj.transcriptPath);
+  const lastVerdictIdx = findLastVerdictIndex(currentTurnEvents);
 
-  if (hasValidVerdict(currentTurnEvents)) {
+  if (lastVerdictIdx >= 0) {
+    const { writeToolCount: postWriteCount, triggerByPush: postPush } = inspectTurnActions(
+      currentTurnEvents.slice(lastVerdictIdx + 1)
+    );
+    if (postWriteCount > 0 || postPush) {
+      process.stdout.write(JSON.stringify({ decision: 'continue', reason: BLOCK_REASON }));
+      return;
+    }
     process.stdout.write('{}');
     return;
   }

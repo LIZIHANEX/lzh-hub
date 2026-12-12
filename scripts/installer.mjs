@@ -8,6 +8,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { restoreHostPrompt } from '../mcp/restore_host_prompt.mjs';
 import { scanPrivacyAndSecrets } from '../mcp/lzh-hub-mcp.mjs';

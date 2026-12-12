@@ -9,7 +9,7 @@ description: "【技能｜个人卡】触发：用户输入 /lzh-hub、要求挂
 
 ## 一、双轨 10→20→30 活继承 ＋ 三层读取优先级
 - **纯本地卡包（U 盘/同步盘）**：换机须**整包拷贝整个卡包目录**（含 `hub.index.json`、`cardpack.manifest.json`、主卡＋全部副卡）且保持单机写入；升级副卡 `methods/` 绝不覆盖 `state/`。
-- **个人 GitHub 私有仓**：配置一次 PAT 后，新机（Win / macOS / Linux / 鸿蒙 PC / Android `DSH Go` & Termux）装播放器即自动 `pull` 继承 `10→20→30`、收口 `push` 交棒，并可用 `--install-subcards` 一键插副卡装全套技能。
+- **个人 GitHub 私有仓**：配置一次 PAT 后，新机（Win / macOS / Linux / 鸿蒙 PC / Android `DSH Go` & Termux）装播放器即自动 `pull` 继承 `10→20→30`、收口 `push` 交棒，默认走 `/` 单入口按需读副卡零散装（`--install-subcards` 仅作旧宿主可选兼容开关）。
 1. **第一优先级**：用户本轮当下原话（临时覆盖仅限本轮或按指示落日记）。
 2. **第二优先级**：当前挂载个人卡（引导区 + 宪章/样张 + 最近 5 条未作废日记 + 交接摘要 + 极轻 `card_toc` 含副卡摘要）。
 3. **第三优先级**：只读出厂默认卡（`~/.lzh-hub/runtime/defaults/starter-disc/` → `<pluginRoot>/defaults/starter-disc/` → `./assets/starter-disc/`）。
