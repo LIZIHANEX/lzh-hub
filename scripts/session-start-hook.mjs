@@ -105,6 +105,23 @@ function formatHookOutput(message, protocol) {
   });
 }
 
+function hasHostPromptConfigured() {
+  const userHome = os.homedir();
+  if (!userHome) return false;
+  const candidates = [
+    path.join(userHome, '.gemini', 'AGENTS.md'),
+    path.join(userHome, '.gemini', 'GEMINI.md'),
+    path.join(userHome, '.claude', 'CLAUDE.md'),
+  ];
+  return candidates.some((p) => {
+    try {
+      return fs.existsSync(p);
+    } catch {
+      return false;
+    }
+  });
+}
+
 async function run() {
   const stdinRaw = await readStdinSafe(12);
   const stdinObj = parseStdinObject(stdinRaw);
@@ -127,14 +144,14 @@ async function run() {
   const snoozeMs = state.snooze_until ? Date.parse(state.snooze_until) : 0;
   const snoozed = Number.isFinite(snoozeMs) && snoozeMs > Date.now();
 
-  if (!state.onboarded && !snoozed) {
+  if (state.onboarded !== true && !snoozed && !hasHostPromptConfigured()) {
     const msg =
       '[LZH-hub 0.0.3 首次开箱] 尚未完成宿主系统提示词适配引导，可打开 LZH-hub 迎宾面板或调用 card_manage(action="prompt_onboarding_status") 查看 Diff 与原路径双冷备方案。';
     process.stdout.write(formatHookOutput(msg, protocol));
     return;
   }
 
-  if (state.pending_evolution_notice === true || process.env.LZH_HUB_EVOLUTION_READY === '1') {
+  if (!snoozed && (state.pending_evolution_notice === true || process.env.LZH_HUB_EVOLUTION_READY === '1')) {
     const msg =
       '[LZH-hub 慢演进轻提醒] 第二副卡 prompt-engine 已有满足 4 锁门控的提示词微调提案，空闲时可调用 card_manage(action="prompt_evolution_check") 审阅。';
     process.stdout.write(formatHookOutput(msg, protocol));
