@@ -105,14 +105,13 @@ function formatHookOutput(message, protocol) {
   });
 }
 
-function hasHostPromptConfigured() {
+function hasHostPromptConfigured(protocol) {
   const userHome = os.homedir();
   if (!userHome) return false;
-  const candidates = [
-    path.join(userHome, '.gemini', 'AGENTS.md'),
-    path.join(userHome, '.gemini', 'GEMINI.md'),
-    path.join(userHome, '.claude', 'CLAUDE.md'),
-  ];
+  const candidates =
+    protocol === 'claude'
+      ? [path.join(userHome, '.claude', 'CLAUDE.md')]
+      : [path.join(userHome, '.gemini', 'AGENTS.md'), path.join(userHome, '.gemini', 'GEMINI.md')];
   return candidates.some((p) => {
     try {
       return fs.existsSync(p);
@@ -144,7 +143,7 @@ async function run() {
   const snoozeMs = state.snooze_until ? Date.parse(state.snooze_until) : 0;
   const snoozed = Number.isFinite(snoozeMs) && snoozeMs > Date.now();
 
-  if (state.onboarded !== true && !snoozed && !hasHostPromptConfigured()) {
+  if (state.onboarded !== true && !snoozed && !hasHostPromptConfigured(protocol)) {
     const msg =
       '[LZH-hub 0.0.3 首次开箱] 尚未完成宿主系统提示词适配引导，可打开 LZH-hub 迎宾面板或调用 card_manage(action="prompt_onboarding_status") 查看 Diff 与原路径双冷备方案。';
     process.stdout.write(formatHookOutput(msg, protocol));

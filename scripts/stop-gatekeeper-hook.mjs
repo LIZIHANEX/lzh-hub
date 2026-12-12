@@ -179,8 +179,16 @@ function countWriteToolDelta(name, rawArgs) {
       parsed = null;
     }
   }
-  if (parsed && typeof parsed === 'object' && Array.isArray(parsed.edits) && parsed.edits.length > 0) {
-    return parsed.edits.length;
+  let edits = parsed?.edits;
+  if (typeof edits === 'string') {
+    try {
+      edits = JSON.parse(edits);
+    } catch {
+      edits = null;
+    }
+  }
+  if (Array.isArray(edits) && edits.length > 0) {
+    return edits.length;
   }
   return 1;
 }
