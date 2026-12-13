@@ -5,6 +5,7 @@
 - **双轨 10→20→30 继承用法**：
   1. **纯本地卡包（U 盘/同步盘）**：换机须**整包拷贝整个卡包目录**（含 `hub.index.json`、`cardpack.manifest.json`、主卡 `cards/` 与全能副卡 `subcards/`），并严格保持单机写入；升级副卡 `methods/` 时绝不覆盖 `state/`。
   2. **个人 GitHub 私有仓**：配置一次 Fine-grained PAT（仅保存在环境变量，绝不写盘），任意新机装好播放器即自动 `pull` 继承 `10→20→30`、收口 `push` 交棒，并可加 `--install-subcards` 一键将副卡技能安全装入宿主。
+  3. **云端网盘补充轨（无 GitHub MCP 宿主适用，如 Google Gemini 等自带云盘连接器宿主）**：技能库持久化纯文本 `skills/lzh-hub/`，用户私人云盘建立独立目录存放**单个完整私有卡包 zip**（新对话 1 次下载到本地沙盒秒级展开）＋空 **`inbox/` 增量目录**（云端新日记/交接仅追加写入 `inbox/`，绝不覆写主包，零写冲突、零 PAT 暴露）。
 - **架构分层**：`skills/lzh-hub/` 为**纯文字零代码内芯**（无脚本亦可直接在各端读卡）；`mcp/` 与 `scripts/` 为**可选本地工具链**（需 Node ≥22，提供 **7 个甜点 MCP 工具**、四级脱敏切片引擎、提示词冷备与全 OS 安装器）。
 - **本机默认共享目录**：`~/.lzh-hub/`（同机多项目、多宿主共享同一套 `runtime/`、`mount.json` 与 `vault/`）。
 - **3 级 `mount.json` 查找链**：`process.env.LZH_HUB_MOUNT_PATH` → `<pluginRoot>/mount.json` → `~/.lzh-hub/mount.json`：
@@ -39,6 +40,7 @@
 | **5. macOS（`darwin`）** | `sh ./install.sh --hosts antigravity,claude,codex,cursor` | zsh/Homebrew Node＋`gh api` / `fetch()` | 沙箱过、待真机 |
 | **6. Android（`DSH Go` / Termux）** | `sh ./install.sh --hosts dsh-go,termux,claude,codex` | 免 Root Ubuntu+Node / Termux＋省流 `skip_subcard_methods` | 沙箱过、待真机 |
 | **7. Cursor / Codex / Claude / Gemini** | `skills/lzh-hub/` 放各自 `~/.*/skills/lzh-hub/` | 按宿主支持可选挂 `lzh-hub-mcp.mjs` | 沙箱过、待真机 |
+| **8. 无 GitHub MCP 云端 AI（Gemini 等）** | 技能库装纯文本 Skill ＋ 个人云盘单包 zip＋`inbox/` | 单次拉包沙盒只读展开＋增量写 `inbox/` | 规范已定、待真机实测 |
 
 ### 鸿蒙 PC（HarmonyOS `aarch64`）实测接入与 404 排雷
 1. **严格 POSIX `/bin/sh` 兼容**：鸿蒙 PC 使用 toybox `sh`（不支持 `[[ ]]`、数组等 bash 语法），请直接执行 `sh ./install.sh`（自动探测内置 Node `/data/storage/el1/bundle/libs/arm64/node/bin/node` 与用户目录 `/storage/Users/currentUser`）。
