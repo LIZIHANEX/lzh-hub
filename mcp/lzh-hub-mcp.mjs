@@ -5772,42 +5772,15 @@ async function handleDoctor(ctx, args = {}) {
   const toolNames = TOOLS.map((t) => t.name);
   const toolsOk = TOOLS.length === 7 && toolNames.includes('card_read') && toolNames.includes('card_manage');
 
-  // 2. Hook protocol & execution latency
+  // 2 + 2b. Hook protocol & execution latency (sequential async probes to avoid Windows spawn contention)
   const hooksJsonPath = path.join(pluginRoot, 'hooks.json');
   const hookScriptPath = path.join(pluginRoot, 'scripts', 'session-start-hook.mjs');
-  const hookConfigured = fs.existsSync(hooksJsonPath) && fs.existsSync(hookScriptPath);
-  let hookElapsedMs = null;
-  let hookSchemaValid = false;
-  if (hookConfigured && args.probe_hook !== false) {
-    const ht0 = Date.now();
-    try {
-      const out = execFileSync(
-        process.execPath,
-        [hookScriptPath],
-        {
-          input: '',
-          env: { ...process.env, LZH_HUB_HOME: getLzhHubHomeDir(), LZH_HUB_PLUGIN_ROOT: pluginRoot },
-          encoding: 'utf8',
-          timeout: 2000,
-        }
-      );
-      hookElapsedMs = Date.now() - ht0;
-      const parsed = JSON.parse(String(out || '').trim() || '{}');
-      hookSchemaValid =
-        out.trim() === '{}' ||
-        Boolean(parsed?.injectSteps?.[0]?.systemMessage?.systemMessage) ||
-        Boolean(parsed?.hookSpecificOutput?.hookEventName === 'SessionStart');
-    } catch {
-      hookElapsedMs = Date.now() - ht0;
-      hookSchemaValid = false;
-    }
-  }
-
-  // 2b. Stop gatekeeper hook protocol & execution latency
   const stopHookScriptPath = path.join(pluginRoot, 'scripts', 'stop-gatekeeper-hook.mjs');
+  const hooksJsonExists = fs.existsSync(hooksJsonPath);
+  const hookConfigured = hooksJsonExists && fs.existsSync(hookScriptPath);
   const stopHookScriptExists = fs.existsSync(stopHookScriptPath);
   let stopHookInJson = false;
-  if (fs.existsSync(hooksJsonPath)) {
+  if (hooksJsonExists) {
     try {
       const hooksObj = readJsonFile(hooksJsonPath);
       stopHookInJson = Boolean(hooksObj?.['lzh-hub-gatekeeper']?.Stop?.[0]?.command);
@@ -5816,26 +5789,47 @@ async function handleDoctor(ctx, args = {}) {
     }
   }
   const stopHookConfigured = stopHookInJson && stopHookScriptExists;
+  let hookElapsedMs = null;
+  let hookSchemaValid = false;
   let stopHookElapsedMs = null;
   let stopHookSchemaValid = false;
-  if (stopHookConfigured && args.probe_hook !== false) {
-    const sht0 = Date.now();
-    try {
-      const stopOut = execFileSync(
-        process.execPath,
-        [stopHookScriptPath],
-        {
-          input: '',
+
+  if (args.probe_hook !== false) {
+    if (hookConfigured) {
+      const ht0 = Date.now();
+      try {
+        const { stdout } = await execFileAsync(process.execPath, [hookScriptPath], {
+          env: { ...process.env, LZH_HUB_HOME: getLzhHubHomeDir(), LZH_HUB_PLUGIN_ROOT: pluginRoot },
+          encoding: 'utf8',
+          timeout: 2000,
+        });
+        const out = String(stdout || '');
+        hookElapsedMs = Date.now() - ht0;
+        const parsed = JSON.parse(out.trim() || '{}');
+        hookSchemaValid =
+          out.trim() === '{}' ||
+          Boolean(parsed?.injectSteps?.[0]?.systemMessage?.systemMessage) ||
+          Boolean(parsed?.hookSpecificOutput?.hookEventName === 'SessionStart');
+      } catch {
+        hookElapsedMs = Date.now() - ht0;
+        hookSchemaValid = false;
+      }
+    }
+
+    if (stopHookConfigured) {
+      const sht0 = Date.now();
+      try {
+        const { stdout } = await execFileAsync(process.execPath, [stopHookScriptPath], {
           env: { ...process.env, LZH_HUB_PLUGIN_ROOT: pluginRoot },
           encoding: 'utf8',
           timeout: 2000,
-        }
-      );
-      stopHookElapsedMs = Date.now() - sht0;
-      stopHookSchemaValid = String(stopOut || '').trim() === '{}';
-    } catch {
-      stopHookElapsedMs = Date.now() - sht0;
-      stopHookSchemaValid = false;
+        });
+        stopHookElapsedMs = Date.now() - sht0;
+        stopHookSchemaValid = String(stdout || '').trim() === '{}';
+      } catch {
+        stopHookElapsedMs = Date.now() - sht0;
+        stopHookSchemaValid = false;
+      }
     }
   }
 
@@ -5846,7 +5840,7 @@ async function handleDoctor(ctx, args = {}) {
     workbuddy: resolveHostPromptInfo({ host: 'workbuddy' }),
   };
 
-  // 4+7. Main card + dual subcards sizes & Tier-0~3 privacy scan (single pass for activeCardDir)
+  // 4+7. Main card + dual subcards sizes & Tier-0~3 privacy scan (single pass for activeCardDir + cached SSOT texts)
   const indexPath = path.join(ctx.vaultRoot, 'hub.index.json');
   const indexData = fs.existsSync(indexPath) ? readJsonFile(indexPath) : null;
   const activeCardId = indexData?.active_card || 'starter-disc';
@@ -5856,22 +5850,33 @@ async function handleDoctor(ctx, args = {}) {
   let privacyHitsCount = 0;
   let privacyScannedFiles = 0;
   const binaryExts = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.zip', '.pdf', '.ico']);
+  const ssotCache = new Map();
+  const ssotTargets = new Set([
+    'world/thesis/rules.md',
+    'profile/persona_deep.md',
+    'dossier/playbook_sop.md',
+  ]);
   if (fs.existsSync(activeCardDir)) {
     for (const f of walkLocalPosixFiles(activeCardDir)) {
       const fp = path.join(activeCardDir, ...f.path.split('/'));
       try {
-        mainCardBytes += fs.statSync(fp).size;
         if (!binaryExts.has(path.extname(fp).toLowerCase())) {
-          const txt = fs.readFileSync(fp, 'utf8');
+          const buf = fs.readFileSync(fp);
+          mainCardBytes += buf.length;
+          const txt = buf.toString('utf8');
           privacyScannedFiles += 1;
           if (scanPrivacyAndSecrets(txt).length > 0) privacyHitsCount += 1;
+          if (ssotTargets.has(f.path)) ssotCache.set(f.path, txt);
+        } else {
+          mainCardBytes += fs.statSync(fp).size;
         }
-      } catch {}
+      } catch {
+        if (ssotTargets.has(f.path)) ssotCache.set(f.path, null);
+      }
     }
   }
   const readPreview = await handleReadActiveCard(ctx, { skip_remote: true });
   const cardReadBytes = Buffer.byteLength(JSON.stringify(readPreview), 'utf8');
-  const subcardSummary = handleListSubcards(ctx);
 
   // 5. Sync timing & cache status
   const syncState = readSyncState(ctx.vaultRoot);
@@ -5887,29 +5892,87 @@ async function handleDoctor(ctx, args = {}) {
   const countDirsOrFiles = (d) =>
     fs.existsSync(d) ? fs.readdirSync(d).filter((n) => n.toLowerCase() !== 'readme.md').length : 0;
 
-  // 7b. Tier-0~3 privacy scan across subcards
+  // 7b. Merged single-pass scan across subcards/: subcardSummary + Tier-0~3 privacy + router_15/skill flags
+  const cpManifest = readCardpackManifest(ctx.vaultRoot);
+  const subEntries = Array.isArray(cpManifest?.subcards) ? [...cpManifest.subcards] : [];
+  const subSeen = new Set(subEntries.map((e) => e.id));
   const subcardsDir = path.join(ctx.vaultRoot, 'subcards');
-  if (fs.existsSync(subcardsDir)) {
+  const subStatsMap = new Map();
+  let router15Exists = false;
+  let router15Lines = 0;
+  let wpSkillsReadable = false;
+  let gatekeeperExists = false;
+  if (fs.existsSync(subcardsDir) && fs.statSync(subcardsDir).isDirectory()) {
     for (const item of walkLocalPosixFiles(subcardsDir)) {
-      const fp = path.join(subcardsDir, ...item.path.split('/'));
+      const rel = item.path;
+      const parts = rel.split('/');
+      const subId = parts[0];
+      if (!subId || subId.startsWith('.')) continue;
+      if (!subSeen.has(subId)) {
+        subSeen.add(subId);
+        subEntries.push({ id: subId, path: `subcards/${subId}` });
+      }
+      let bucket = subStatsMap.get(subId);
+      if (!bucket) {
+        bucket = { exists: true, totalBytes: 0, methodsFiles: 0, stateEntries: 0, manifest: {} };
+        subStatsMap.set(subId, bucket);
+      }
+      if (parts[1] === 'methods' && parts.length >= 3) {
+        bucket.methodsFiles += 1;
+      } else if (
+        parts[1] === 'state' &&
+        parts.length === 4 &&
+        !parts[2].startsWith('.') &&
+        parts[3].endsWith('.md') &&
+        parts[3].toLowerCase() !== 'readme.md'
+      ) {
+        bucket.stateEntries += 1;
+      }
+      if (rel === 'weapons-pack/methods/skills/test-driven-development/SKILL.md') {
+        wpSkillsReadable = true;
+      } else if (rel === 'weapons-pack/methods/skills/cyber-lzh-gatekeeper/SKILL.md') {
+        gatekeeperExists = true;
+      }
+      const fp = path.join(subcardsDir, ...parts);
       try {
         if (!binaryExts.has(path.extname(fp).toLowerCase())) {
-          const txt = fs.readFileSync(fp, 'utf8');
+          const buf = fs.readFileSync(fp);
+          bucket.totalBytes += buf.length;
+          const txt = buf.toString('utf8');
           privacyScannedFiles += 1;
           if (scanPrivacyAndSecrets(txt).length > 0) privacyHitsCount += 1;
+          if (parts.length === 2 && parts[1] === 'subcard.json') {
+            try { bucket.manifest = JSON.parse(txt); } catch {}
+          }
+          if (rel === 'weapons-pack/methods/router_15.md') {
+            router15Exists = true;
+            router15Lines = txt.trimEnd().split(/\r?\n/).length;
+          }
+        } else {
+          bucket.totalBytes += fs.statSync(fp).size;
         }
       } catch {}
     }
   }
+  const subcardsList = subEntries.map((e) => {
+    const safeId = assertSafeSegment(e.id || 'weapons-pack', 'subcard_id');
+    const bucket = subStatsMap.get(safeId) || { exists: false, totalBytes: 0, methodsFiles: 0, stateEntries: 0, manifest: {} };
+    const budgetMb = Number(e.size_budget_mb || bucket.manifest.size_budget_mb || 2.5);
+    return {
+      id: bucket.manifest.id || safeId,
+      version: bucket.manifest.version || e.version || PLAYER_VERSION,
+      exists: bucket.exists,
+      total_bytes: bucket.totalBytes,
+      within_budget: bucket.totalBytes < budgetMb * 1024 * 1024,
+      methods_files: bucket.methodsFiles,
+      state_entries_count: bucket.stateEntries,
+    };
+  });
+  const subcardSummary = {
+    subcards_count: subcardsList.length,
+    subcards: subcardsList,
+  };
 
-  const router15Path = path.join(ctx.vaultRoot, 'subcards', 'weapons-pack', 'methods', 'router_15.md');
-  const router15Exists = fs.existsSync(router15Path);
-  const router15Lines = router15Exists ? fs.readFileSync(router15Path, 'utf8').trimEnd().split(/\r?\n/).length : 0;
-  const wpSkillsDir = path.join(ctx.vaultRoot, 'subcards', 'weapons-pack', 'methods', 'skills');
-  const wpSkillsReadable =
-    fs.existsSync(wpSkillsDir) && fs.existsSync(path.join(wpSkillsDir, 'test-driven-development', 'SKILL.md'));
-  const gatekeeperExists =
-    fs.existsSync(wpSkillsDir) && fs.existsSync(path.join(wpSkillsDir, 'cyber-lzh-gatekeeper', 'SKILL.md'));
   const skillRoutesObj = readPreview.card_toc?.skill_routes || null;
   const skillRoutesBytes = skillRoutesObj ? Buffer.byteLength(JSON.stringify(skillRoutesObj), 'utf8') : 0;
   const coldVaultDir = path.join(getLzhHubHomeDir(), 'skill-cold-vault');
@@ -5917,30 +5980,71 @@ async function handleDoctor(ctx, args = {}) {
   let coldVaultTopSkills = 0;
   let coldVaultSkillMdFiles = 0;
   if (fs.existsSync(coldVaultDir) && fs.statSync(coldVaultDir).isDirectory()) {
-    for (const plugEntry of fs.readdirSync(coldVaultDir, { withFileTypes: true })) {
-      if (!plugEntry.isDirectory()) continue;
-      const skRoot = path.join(coldVaultDir, plugEntry.name, 'skills');
-      if (!fs.existsSync(skRoot) || !fs.statSync(skRoot).isDirectory()) continue;
-      for (const skEntry of fs.readdirSync(skRoot, { withFileTypes: true })) {
-        if (skEntry.isDirectory() && fs.existsSync(path.join(skRoot, skEntry.name, 'SKILL.md'))) {
-          coldVaultTopSkills += 1;
+    const walkColdVault = (dir, depth, inSkillsDir) => {
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) {
+          const nextInSkills = depth === 1 ? ent.name === 'skills' : inSkillsDir;
+          walkColdVault(full, depth + 1, nextInSkills);
+        } else if (ent.isFile() && ent.name === 'SKILL.md') {
+          coldVaultSkillMdFiles += 1;
+          if (depth === 3 && inSkillsDir) coldVaultTopSkills += 1;
         }
       }
-    }
-    const countSkillMd = (dir) => {
-      let n = 0;
-      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-        if (ent.isDirectory()) n += countSkillMd(path.join(dir, ent.name));
-        else if (ent.isFile() && ent.name === 'SKILL.md') n += 1;
-      }
-      return n;
     };
-    coldVaultSkillMdFiles = countSkillMd(coldVaultDir);
+    walkColdVault(coldVaultDir, 0, false);
     coldVaultStatus = coldVaultTopSkills > 0 ? 'ready' : 'empty';
   }
   const skillRoutingOk =
     (!router15Exists || router15Lines <= 15) &&
     (!skillRoutesObj || skillRoutesBytes <= 180);
+
+  // 7c. Lightweight read-only SSOT drift check (reuses texts cached during activeCardDir pass)
+  const ssotDrifts = [];
+  let ssotCheckedFiles = 0;
+  if (ssotCache.has('world/thesis/rules.md')) {
+    ssotCheckedFiles += 1;
+    const rTxt = ssotCache.get('world/thesis/rules.md');
+    if (rTxt === null) {
+      ssotDrifts.push('world/thesis/rules.md: unreadable');
+    } else if (!/论文正文[\s\S]{0,16}1\.5\s*倍行距/.test(rTxt) || !rTxt.includes('单倍行距')) {
+      ssotDrifts.push('world/thesis/rules.md: missing 1.5x body vs single-spaced attachment split');
+    }
+  }
+  if (ssotCache.has('profile/persona_deep.md')) {
+    ssotCheckedFiles += 1;
+    const pTxt = ssotCache.get('profile/persona_deep.md');
+    if (pTxt === null) {
+      ssotDrifts.push('profile/persona_deep.md: unreadable');
+    } else {
+      if (pTxt.includes('单倍行距')) ssotDrifts.push('profile/persona_deep.md: duplicate stale 单倍行距');
+      if (pTxt.includes('不用括号') || pTxt.includes('粗体/表格/括号')) {
+        ssotDrifts.push('profile/persona_deep.md: duplicate stale 不用括号/粗体/表格/括号');
+      }
+      if (!pTxt.includes('world/thesis/rules.md')) {
+        ssotDrifts.push('profile/persona_deep.md: missing SSOT pointer to world/thesis/rules.md');
+      }
+    }
+  }
+  if (ssotCache.has('dossier/playbook_sop.md')) {
+    ssotCheckedFiles += 1;
+    const sTxt = ssotCache.get('dossier/playbook_sop.md');
+    if (sTxt === null) {
+      ssotDrifts.push('dossier/playbook_sop.md: unreadable');
+    } else {
+      if (!sTxt.includes('router_15.md')) {
+        ssotDrifts.push('dossier/playbook_sop.md: missing SSOT pointer to router_15.md');
+      }
+      const staleRoutes = ['agent-ace', 'dev-expert-pro', 'research-writing-skill', 'citation-management', 'ui-ux-pro-max', 'what-if-oracle'];
+      for (const tok of staleRoutes) {
+        if (sTxt.includes(tok)) {
+          ssotDrifts.push(`dossier/playbook_sop.md: stale duplicate route token ${tok}`);
+          break;
+        }
+      }
+    }
+  }
+  const ssotDriftOk = ssotDrifts.length === 0;
 
   const state = readOnboardingState();
   const snoozeMs = state.snooze_until ? Date.parse(state.snooze_until) : 0;
@@ -5957,6 +6061,7 @@ async function handleDoctor(ctx, args = {}) {
     privacyHitsCount === 0 &&
     cardReadBytes <= 9600 &&
     skillRoutingOk &&
+    ssotDriftOk &&
     (subcardSummary.subcards.length === 0 || allSubcardsOk)
       ? 'HEALTHY'
       : 'WARN';
@@ -6042,6 +6147,11 @@ async function handleDoctor(ctx, args = {}) {
     privacy: {
       tier0_to_3_hits: privacyHitsCount,
       scanned_files: privacyScannedFiles,
+    },
+    ssot_drift: {
+      ok: ssotDriftOk,
+      checked_files: ssotCheckedFiles,
+      drifts: ssotDrifts,
     },
     runtime: {
       node_version: process.version,

@@ -168,33 +168,80 @@ function stringifyArgs(raw) {
 }
 
 const BATCH_APPLY_EDITS_RE = /^(?:apply_edits|mcp_agy-fast_fast_apply_edits|fast_apply_edits)$/;
+const DOC_EXT_RE = /\.(?:md|markdown|txt|tex|rst)$/i;
+const LARGE_DOC_BYTES_THRESHOLD = 1800;
+const LARGE_DOC_CJK_THRESHOLD = 600;
 
-function countWriteToolDelta(name, rawArgs) {
-  if (!BATCH_APPLY_EDITS_RE.test(name)) return 1;
-  let parsed = rawArgs;
-  if (typeof parsed === 'string') {
-    try {
-      parsed = JSON.parse(parsed);
-    } catch {
-      parsed = null;
-    }
+function parseMaybeJson(val) {
+  if (typeof val !== 'string') return val;
+  try {
+    return JSON.parse(val);
+  } catch {
+    return null;
   }
-  let edits = parsed?.edits;
-  if (typeof edits === 'string') {
-    try {
-      edits = JSON.parse(edits);
-    } catch {
-      edits = null;
+}
+
+function countCjkChars(str) {
+  if (typeof str !== 'string' || !str) return 0;
+  const m = str.match(/[\u4e00-\u9fff]/g);
+  return m ? m.length : 0;
+}
+
+function analyzeWriteToolCall(name, rawArgs) {
+  const parsed = parseMaybeJson(rawArgs);
+  const obj = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+
+  if (!BATCH_APPLY_EDITS_RE.test(name)) {
+    let docBytes = 0;
+    let docCjk = 0;
+    const targetPath = String(obj?.Path || obj?.path || obj?.TargetFile || '');
+    if (DOC_EXT_RE.test(targetPath)) {
+      const texts = [];
+      if (typeof obj?.Content === 'string') texts.push(obj.Content);
+      if (typeof obj?.Replacement === 'string') texts.push(obj.Replacement);
+      if (typeof obj?.ReplacementContent === 'string') texts.push(obj.ReplacementContent);
+      if (Array.isArray(obj?.Edits)) {
+        for (const e of obj.Edits) {
+          if (typeof e?.Replacement === 'string') texts.push(e.Replacement);
+        }
+      }
+      for (const t of texts) {
+        docBytes += Buffer.byteLength(t, 'utf8');
+        docCjk += countCjkChars(t);
+      }
     }
+    return { delta: 1, docBytes, docCjk };
   }
+
+  let edits = parseMaybeJson(obj?.edits);
   if (Array.isArray(edits) && edits.length > 0) {
-    return edits.length;
+    let docBytes = 0;
+    let docCjk = 0;
+    for (const edit of edits) {
+      const ep = String(edit?.path || edit?.Path || '');
+      if (!DOC_EXT_RE.test(ep)) continue;
+      if (typeof edit?.create === 'string') {
+        docBytes += Buffer.byteLength(edit.create, 'utf8');
+        docCjk += countCjkChars(edit.create);
+      }
+      if (Array.isArray(edit?.hunks)) {
+        for (const h of edit.hunks) {
+          if (typeof h?.replacement === 'string') {
+            docBytes += Buffer.byteLength(h.replacement, 'utf8');
+            docCjk += countCjkChars(h.replacement);
+          }
+        }
+      }
+    }
+    return { delta: edits.length, docBytes, docCjk };
   }
-  return 1;
+  return { delta: 1, docBytes: 0, docCjk: 0 };
 }
 
 function inspectTurnActions(currentTurnEvents) {
   let writeToolCount = 0;
+  let docWriteBytes = 0;
+  let docWriteCjk = 0;
   let triggerByPush = false;
 
   const inspectToolCall = (tc) => {
@@ -203,7 +250,10 @@ function inspectTurnActions(currentTurnEvents) {
     const rawArgs = tc.args ?? tc.arguments ?? tc.input ?? tc.command ?? '';
     const argsStr = stringifyArgs(rawArgs).replace(/\\"/g, '"');
     if (WRITE_TOOL_RE.test(name)) {
-      writeToolCount += countWriteToolDelta(name, rawArgs);
+      const { delta, docBytes, docCjk } = analyzeWriteToolCall(name, rawArgs);
+      writeToolCount += delta;
+      docWriteBytes += docBytes;
+      docWriteCjk += docCjk;
     }
     if (name === 'run_command' || name === 'mcp_agy-fast_fast_run_checks') {
       if (PUSH_CMD_RE.test(argsStr)) triggerByPush = true;
@@ -230,7 +280,9 @@ function inspectTurnActions(currentTurnEvents) {
     }
   }
 
-  return { writeToolCount, triggerByPush };
+  const triggerByLargeDoc =
+    docWriteBytes >= LARGE_DOC_BYTES_THRESHOLD || docWriteCjk >= LARGE_DOC_CJK_THRESHOLD;
+  return { writeToolCount, triggerByPush, triggerByLargeDoc };
 }
 
 async function run() {
@@ -273,9 +325,9 @@ async function run() {
   }
 
   const triggerByUser = /(?:^|\s)\/goal(?:\s|$)|交前审|跑赛博审|赛博盘主/.test(lastUserInput);
-  const { writeToolCount, triggerByPush } = inspectTurnActions(currentTurnEvents);
+  const { writeToolCount, triggerByPush, triggerByLargeDoc } = inspectTurnActions(currentTurnEvents);
 
-  if (triggerByUser || writeToolCount >= 3 || triggerByPush) {
+  if (triggerByUser || writeToolCount >= 3 || triggerByPush || triggerByLargeDoc) {
     process.stdout.write(JSON.stringify({ decision: 'continue', reason: BLOCK_REASON }));
     return;
   }
