@@ -7,6 +7,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -279,9 +280,14 @@ async function run() {
   }
 
   const convId = String(stdinObj.conversationId || stdinObj.session_id || stdinObj.conversation_id || '').trim();
+  const inputHash = crypto.createHash('sha256').update(userInput).digest('hex').slice(0, 16);
   const cachePath = path.join(homeDir, 'bb-session-cache.json');
   const cache = readSessionCache(cachePath);
   const prevRec = convId && cache.sessions[convId] ? cache.sessions[convId] : null;
+  if (convId && prevRec && prevRec.last_input_hash === inputHash) {
+    process.stdout.write('{}');
+    return;
+  }
   const alreadyInjected = new Set(Array.isArray(prevRec?.injected) ? prevRec.injected : []);
 
   const userLower = userInput.toLowerCase();
@@ -305,6 +311,15 @@ async function run() {
     .slice(0, MAX_PROJECTS_PER_TURN);
 
   if (candidates.length === 0) {
+    if (convId && prevRec && prevRec.last_input_hash !== inputHash) {
+      cache.sessions[convId] = {
+        ...prevRec,
+        injected: [...alreadyInjected],
+        last_input_hash: inputHash,
+        updated_at: new Date().toISOString(),
+      };
+      writeSessionCache(cachePath, cache);
+    }
     process.stdout.write('{}');
     return;
   }
@@ -331,6 +346,15 @@ async function run() {
   }
 
   if (blocks.length === 0) {
+    if (convId && prevRec && prevRec.last_input_hash !== inputHash) {
+      cache.sessions[convId] = {
+        ...prevRec,
+        injected: [...alreadyInjected],
+        last_input_hash: inputHash,
+        updated_at: new Date().toISOString(),
+      };
+      writeSessionCache(cachePath, cache);
+    }
     process.stdout.write('{}');
     return;
   }
@@ -339,6 +363,7 @@ async function run() {
     for (const slot of injectedNow) alreadyInjected.add(slot);
     cache.sessions[convId] = {
       injected: [...alreadyInjected],
+      last_input_hash: inputHash,
       updated_at: new Date().toISOString(),
     };
     writeSessionCache(cachePath, cache);

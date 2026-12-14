@@ -354,8 +354,7 @@ async function run() {
       triggerByPush ||
       triggerByUser ||
       triggerByLargeDoc ||
-      /(?:收尾|收口|封箱|交接|总结|完成)/i.test(lastUserInput) ||
-      currentTurnEvents.length > 0);
+      /(?:收尾|收口|封箱|交接|总结|完成)/i.test(lastUserInput));
 
   if (triggerByUser || writeToolCount >= 3 || triggerByPush || triggerByLargeDoc) {
     const reason = needHighWaterNotice ? `${BLOCK_REASON}\n${HIGH_WATER_NOTICE}` : BLOCK_REASON;
