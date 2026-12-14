@@ -10,7 +10,7 @@ const CONTEXT_WARN_BYTES = Number(process.env.LZH_HUB_CONTEXT_WARN_BYTES) || 600
 const BLOCK_REASON =
   '[LZH-hub 赛博盘主硬门禁] 本轮涉及重大改动/推送且尚未完成 cyber-lzh-gatekeeper 独立终审。请立即按 subcards/weapons-pack/methods/skills/cyber-lzh-gatekeeper/SKILL.md 冻结改动与实跑证据执行终审（无授权启子代理时走冷眼清零复核），拿到 VERDICT: PASS（或诚实标 UNRESOLVED）后再交付。';
 const HIGH_WATER_NOTICE =
-  '[LZH-hub 高水位断路器] 当前转录已达 >=600 KB 且本轮未写入 HANDOFF.md，请先调用 card_log(target="handoff") 将未完状态原文落盘 HANDOFF.md，勿靠摘要压缩续命（设 LZH_HUB_CONTEXT_GUARD=0 可关闭）。';
+  '[LZH-hub 高水位断路器] 当前转录已达 >=600 KB 且本轮未写入项目黑板/HANDOFF.md，请优先调用 card_log(target="subcard_state", subcard_id="project-blackboard", slot="<project>", mode="active") 或 target="handoff" 落盘未完状态，勿靠摘要压缩续命（设 LZH_HUB_CONTEXT_GUARD=0 可关闭）。';
 
 function readStdinSafe(timeoutMs = 20) {
   return new Promise((resolve) => {
@@ -265,8 +265,10 @@ function inspectTurnActions(currentTurnEvents) {
     if (
       /update_handoff/i.test(name) ||
       ((/card_log/i.test(name) || name === 'call_mcp_tool') &&
-        /card_log|handoff/i.test(`${name} ${argsStr}`) &&
-        /"target"\s*:\s*"handoff"|'target'\s*:\s*'handoff'|\btarget\s*[:=]\s*["']?handoff["']?/i.test(argsStr))
+        /card_log|handoff|project-blackboard/i.test(`${name} ${argsStr}`) &&
+        (/"target"\s*:\s*"handoff"|'target'\s*:\s*'handoff'|\btarget\s*[:=]\s*["']?handoff["']?/i.test(argsStr) ||
+          (/(?:"target"\s*:\s*"subcard_state"|'target'\s*:\s*'subcard_state'|\btarget\s*[:=]\s*["']?subcard_state["']?)/i.test(argsStr) &&
+            /project-blackboard/i.test(argsStr))))
     ) {
       hasHandoffLog = true;
     }

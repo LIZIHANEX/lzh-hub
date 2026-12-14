@@ -483,7 +483,7 @@ export function runInstall(options = {}) {
   if (fs.existsSync(path.join(PLAYER_ROOT, 'ui'))) {
     copyDirRecursive(path.join(PLAYER_ROOT, 'ui'), path.join(runtimeDir, 'ui'));
   }
-  for (const hookScript of ['session-start-hook.mjs', 'stop-gatekeeper-hook.mjs']) {
+  for (const hookScript of ['session-start-hook.mjs', 'stop-gatekeeper-hook.mjs', 'blackboard-inject-hook.mjs']) {
     if (fs.existsSync(path.join(PLAYER_ROOT, 'scripts', hookScript))) {
       fs.mkdirSync(path.join(runtimeDir, 'scripts'), { recursive: true });
       fs.copyFileSync(

@@ -5759,7 +5759,10 @@ function handlePromptEvolutionCheck(ctx, args = {}) {
 const SUBCARD_STATE_SLOTS = {
   'weapons-pack': new Set(['cairn', 'gotchas', 'eval-history']),
   'prompt-engine': new Set(['signals', 'proposals', 'history']),
+  'project-blackboard': 'DYNAMIC_PROJECT_SLOT',
 };
+const BB_SUBCARD_SLOT_RE = /^[a-z0-9][a-z0-9_-]{1,31}$/;
+const BB_SUBCARD_ACTIVE_MAX_BYTES = 2000;
 
 function handleWriteSubcardState(ctx, args = {}) {
   const subcardId = assertSafeSegment(String(args.subcard_id || '').trim(), 'subcard_id');
@@ -5768,7 +5771,14 @@ function handleWriteSubcardState(ctx, args = {}) {
     throw new Error(`INVALID_SUBCARD_ID: "${subcardId}" must be one of [${Object.keys(SUBCARD_STATE_SLOTS).join('|')}]`);
   }
   const slot = assertSafeSegment(String(args.slot || '').trim(), 'slot');
-  if (!allowedSlots.has(slot)) {
+  const isDynamicProjectSlot = allowedSlots === 'DYNAMIC_PROJECT_SLOT';
+  if (isDynamicProjectSlot) {
+    if (!BB_SUBCARD_SLOT_RE.test(slot)) {
+      throw new Error(
+        `INVALID_SUBCARD_SLOT: slot "${slot}" for "${subcardId}" must match ${BB_SUBCARD_SLOT_RE}`
+      );
+    }
+  } else if (!allowedSlots.has(slot)) {
     throw new Error(
       `INVALID_SUBCARD_SLOT: slot "${slot}" not allowed for subcard "${subcardId}" (allowed: ${[...allowedSlots].join('|')})`
     );
@@ -5779,7 +5789,14 @@ function handleWriteSubcardState(ctx, args = {}) {
   if (!device) {
     throw new Error('INVALID_DEVICE: device must contain alphanumeric characters');
   }
-  const rawSlug = String(args.slug || args.short_title || '').trim().replace(/\.md$/i, '');
+  const mode = isDynamicProjectSlot
+    ? String(args.mode !== undefined && args.mode !== null ? args.mode : 'active').trim().toLowerCase()
+    : '';
+  if (isDynamicProjectSlot && mode !== 'active' && mode !== 'archive') {
+    throw new Error(`INVALID_BLACKBOARD_MODE: "${mode}" must be "active" or "archive"`);
+  }
+  const defaultSlug = isDynamicProjectSlot ? (mode === 'archive' ? 'snapshot' : 'active') : '';
+  const rawSlug = String(args.slug || args.short_title || defaultSlug).trim().replace(/\.md$/i, '');
   const cleanSlug = assertSafeSegment(rawSlug, 'slug').replace(/\s+/g, '-');
   if (!cleanSlug || /^\.+$/.test(cleanSlug)) {
     throw new Error('INVALID_SLUG: slug is required');
@@ -5804,16 +5821,77 @@ function handleWriteSubcardState(ctx, args = {}) {
   fs.mkdirSync(slotDir, { recursive: true });
 
   const now = formatNowLocal();
+  const payload = content + '\n';
+  const expectedSha = sha256Text(payload);
+
+  if (isDynamicProjectSlot && mode === 'active') {
+    const payloadBytes = Buffer.byteLength(payload, 'utf8');
+    if (payloadBytes > BB_SUBCARD_ACTIVE_MAX_BYTES) {
+      throw new Error(
+        `BLACKBOARD_ACTIVE_TOO_LARGE: ${payloadBytes}B exceeds ${BB_SUBCARD_ACTIVE_MAX_BYTES}B limit for ACTIVE.md`
+      );
+    }
+    const activePath = assertWithinRoot(slotDir, path.join(slotDir, 'ACTIVE.md'));
+    let rolledOverTo = null;
+    if (fs.existsSync(activePath)) {
+      const prevActive = fs.readFileSync(activePath, 'utf8');
+      if (prevActive !== payload) {
+        const archiveDir = assertWithinRoot(slotDir, path.join(slotDir, 'archive'));
+        fs.mkdirSync(archiveDir, { recursive: true });
+        const rollBase = `${now.fileStamp}_${device}_rollover`;
+        let rollName = `${rollBase}.md`;
+        let suffix = 2;
+        while (fs.existsSync(path.join(archiveDir, rollName))) {
+          rollName = `${rollBase}-${suffix}.md`;
+          suffix += 1;
+        }
+        const rollPath = assertWithinRoot(archiveDir, path.join(archiveDir, rollName));
+        const prevSha = sha256Text(prevActive);
+        writeUtf8NoBom(rollPath, prevActive);
+        if (sha256Text(fs.readFileSync(rollPath, 'utf8')) !== prevSha) {
+          throw new Error(`BLACKBOARD_ROLLOVER_SHA_MISMATCH: ${rollName}`);
+        }
+        rolledOverTo = `subcards/${subcardId}/state/${slot}/archive/${rollName}`;
+      }
+    }
+    writeUtf8NoBom(activePath, payload);
+    const readback = fs.readFileSync(activePath, 'utf8');
+    const readbackSha = sha256Text(readback);
+    if (readbackSha !== expectedSha) {
+      throw new Error(`SUBCARD_STATE_WRITE_SHA_MISMATCH: ACTIVE.md`);
+    }
+    const evolutionNotice = refreshPendingEvolutionNotice(ctx);
+    return {
+      ok: true,
+      target: 'subcard_state',
+      subcard_id: subcardId,
+      slot,
+      mode: 'active',
+      device,
+      filename: 'ACTIVE.md',
+      relative_path: `subcards/${subcardId}/state/${slot}/ACTIVE.md`,
+      path: activePath,
+      bytes: payloadBytes,
+      rolled_over_to: rolledOverTo,
+      sha256: readbackSha,
+      stripped_invisible_count: cleanedSub.count,
+      evolution_notice: evolutionNotice,
+    };
+  }
+
+  const targetDir =
+    isDynamicProjectSlot && mode === 'archive'
+      ? assertWithinRoot(slotDir, path.join(slotDir, 'archive'))
+      : slotDir;
+  fs.mkdirSync(targetDir, { recursive: true });
   const baseStem = `${now.fileStamp}_${device}_${cleanSlug}`;
   let filename = `${baseStem}.md`;
   let suffix = 2;
-  while (fs.existsSync(path.join(slotDir, filename))) {
+  while (fs.existsSync(path.join(targetDir, filename))) {
     filename = `${baseStem}-${suffix}.md`;
     suffix += 1;
   }
-  const fullPath = assertWithinRoot(slotDir, path.join(slotDir, filename));
-  const payload = content + '\n';
-  const expectedSha = sha256Text(payload);
+  const fullPath = assertWithinRoot(targetDir, path.join(targetDir, filename));
   writeUtf8NoBom(fullPath, payload);
   const readback = fs.readFileSync(fullPath, 'utf8');
   const readbackSha = sha256Text(readback);
@@ -5821,17 +5899,24 @@ function handleWriteSubcardState(ctx, args = {}) {
     throw new Error(`SUBCARD_STATE_WRITE_SHA_MISMATCH: ${filename}`);
   }
 
+  const relPath =
+    isDynamicProjectSlot && mode === 'archive'
+      ? `subcards/${subcardId}/state/${slot}/archive/${filename}`
+      : `subcards/${subcardId}/state/${slot}/${filename}`;
+
   const evolutionNotice = refreshPendingEvolutionNotice(ctx);
   return {
     ok: true,
     target: 'subcard_state',
     subcard_id: subcardId,
     slot,
+    ...(isDynamicProjectSlot ? { mode } : {}),
     device,
     slug: cleanSlug,
     filename,
-    relative_path: `subcards/${subcardId}/state/${slot}/${filename}`,
+    relative_path: relPath,
     path: fullPath,
+    bytes: Buffer.byteLength(payload, 'utf8'),
     sha256: readbackSha,
     stripped_invisible_count: cleanedSub.count,
     evolution_notice: evolutionNotice,
@@ -5846,34 +5931,47 @@ async function handleDoctor(ctx, args = {}) {
   const toolNames = TOOLS.map((t) => t.name);
   const toolsOk = TOOLS.length === 7 && toolNames.includes('card_read') && toolNames.includes('card_manage');
 
-  // 2 + 2b. Hook protocol & execution latency (sequential async probes to avoid Windows spawn contention)
+  // 2 + 2b + 2c. Hook protocol & execution latency (sequential async probes to avoid Windows spawn contention)
   const hooksJsonPath = path.join(pluginRoot, 'hooks.json');
   const hookScriptPath = path.join(pluginRoot, 'scripts', 'session-start-hook.mjs');
   const stopHookScriptPath = path.join(pluginRoot, 'scripts', 'stop-gatekeeper-hook.mjs');
+  const blackboardHookScriptPath = path.join(pluginRoot, 'scripts', 'blackboard-inject-hook.mjs');
   const hooksJsonExists = fs.existsSync(hooksJsonPath);
   const hookConfigured = hooksJsonExists && fs.existsSync(hookScriptPath);
   const stopHookScriptExists = fs.existsSync(stopHookScriptPath);
+  const blackboardHookScriptExists = fs.existsSync(blackboardHookScriptPath);
   let stopHookInJson = false;
+  let blackboardHookInJson = false;
   if (hooksJsonExists) {
     try {
       const hooksObj = readJsonFile(hooksJsonPath);
       stopHookInJson = Boolean(hooksObj?.['lzh-hub-gatekeeper']?.Stop?.[0]?.command);
+      blackboardHookInJson = Boolean(hooksObj?.['lzh-hub-blackboard']?.PreInvocation?.[0]?.command);
     } catch {
       stopHookInJson = false;
+      blackboardHookInJson = false;
     }
   }
   const stopHookConfigured = stopHookInJson && stopHookScriptExists;
+  const blackboardHookConfigured = blackboardHookInJson && blackboardHookScriptExists;
   let hookElapsedMs = null;
   let hookSchemaValid = false;
   let stopHookElapsedMs = null;
   let stopHookSchemaValid = false;
+  let blackboardHookElapsedMs = null;
+  let blackboardHookSchemaValid = false;
 
   if (args.probe_hook !== false) {
     if (hookConfigured) {
       const ht0 = Date.now();
       try {
         const { stdout } = await execFileAsync(process.execPath, [hookScriptPath], {
-          env: { ...process.env, LZH_HUB_HOME: getLzhHubHomeDir(), LZH_HUB_PLUGIN_ROOT: pluginRoot },
+          env: {
+            ...process.env,
+            LZH_HUB_HOME: getLzhHubHomeDir(),
+            LZH_HUB_PLUGIN_ROOT: pluginRoot,
+            LZH_HUB_VAULT_ROOT: ctx.vaultRoot,
+          },
           encoding: 'utf8',
           timeout: 2000,
         });
@@ -5903,6 +6001,32 @@ async function handleDoctor(ctx, args = {}) {
       } catch {
         stopHookElapsedMs = Date.now() - sht0;
         stopHookSchemaValid = false;
+      }
+    }
+
+    if (blackboardHookConfigured) {
+      const bht0 = Date.now();
+      try {
+        const { stdout } = await execFileAsync(process.execPath, [blackboardHookScriptPath], {
+          env: {
+            ...process.env,
+            LZH_HUB_HOME: getLzhHubHomeDir(),
+            LZH_HUB_PLUGIN_ROOT: pluginRoot,
+            LZH_HUB_VAULT_ROOT: ctx.vaultRoot,
+          },
+          encoding: 'utf8',
+          timeout: 2000,
+        });
+        const out = String(stdout || '');
+        blackboardHookElapsedMs = Date.now() - bht0;
+        const parsed = JSON.parse(out.trim() || '{}');
+        blackboardHookSchemaValid =
+          out.trim() === '{}' ||
+          Boolean(parsed?.injectSteps?.[0]?.systemMessage?.systemMessage) ||
+          Boolean(parsed?.hookSpecificOutput?.additionalContext);
+      } catch {
+        blackboardHookElapsedMs = Date.now() - bht0;
+        blackboardHookSchemaValid = false;
       }
     }
   }
@@ -6014,12 +6138,19 @@ async function handleDoctor(ctx, args = {}) {
   let router15Lines = 0;
   let wpSkillsReadable = false;
   let gatekeeperExists = false;
+  let bbExists = false;
+  let bbRoutesPresent = false;
+  let bbRoutesValid = false;
+  let bbRoutesCount = 0;
+  const bbActiveSlots = [];
+  const bbOversizedSlots = [];
   if (fs.existsSync(subcardsDir) && fs.statSync(subcardsDir).isDirectory()) {
     for (const item of walkLocalPosixFiles(subcardsDir)) {
       const rel = item.path;
       const parts = rel.split('/');
       const subId = parts[0];
       if (!subId || subId.startsWith('.')) continue;
+      if (subId === 'project-blackboard') bbExists = true;
       if (!subSeen.has(subId)) {
         subSeen.add(subId);
         subEntries.push({ id: subId, path: `subcards/${subId}` });
@@ -6059,6 +6190,29 @@ async function handleDoctor(ctx, args = {}) {
           if (rel === 'weapons-pack/methods/router_15.md') {
             router15Exists = true;
             router15Lines = txt.trimEnd().split(/\r?\n/).length;
+          } else if (rel === 'project-blackboard/methods/project_routes.json') {
+            bbRoutesPresent = true;
+            try {
+              const rj = JSON.parse(txt.replace(/^\uFEFF/, ''));
+              if (rj && typeof rj === 'object' && Array.isArray(rj.projects)) {
+                bbRoutesValid = true;
+                bbRoutesCount = rj.projects.length;
+              }
+            } catch {
+              bbRoutesValid = false;
+            }
+          } else if (
+            subId === 'project-blackboard' &&
+            parts[1] === 'state' &&
+            parts.length === 4 &&
+            !parts[2].startsWith('.') &&
+            parts[3] === 'ACTIVE.md'
+          ) {
+            const withinLimit = buf.length <= BB_SUBCARD_ACTIVE_MAX_BYTES;
+            bbActiveSlots.push({ slot: parts[2], bytes: buf.length, within_limit: withinLimit });
+            if (!withinLimit) {
+              bbOversizedSlots.push({ slot: parts[2], bytes: buf.length });
+            }
           }
         } else {
           bucket.totalBytes += fs.statSync(fp).size;
@@ -6163,17 +6317,20 @@ async function handleDoctor(ctx, args = {}) {
   const snoozed = Number.isFinite(snoozeMs) && snoozeMs > Date.now();
   const allSubcardsOk =
     subcardSummary.subcards.length > 0 && subcardSummary.subcards.every((s) => s.exists && s.within_budget);
+  const projectBlackboardOk = !bbExists || (bbRoutesPresent && bbRoutesValid && bbOversizedSlots.length === 0);
   const elapsedMs = Date.now() - t0;
   const overallStatus =
     toolsOk &&
     hookConfigured &&
     stopHookConfigured &&
-    (args.probe_hook === false || stopHookSchemaValid) &&
+    blackboardHookConfigured &&
+    (args.probe_hook === false || (stopHookSchemaValid && blackboardHookSchemaValid)) &&
     starterReadonly &&
     privacyHitsCount === 0 &&
     cardReadBytes <= 9600 &&
     skillRoutingOk &&
     ssotDriftOk &&
+    projectBlackboardOk &&
     invisibleTotalHits === 0 &&
     (subcardSummary.subcards.length === 0 || allSubcardsOk)
       ? 'HEALTHY'
@@ -6214,6 +6371,23 @@ async function handleDoctor(ctx, args = {}) {
       script_exists: stopHookScriptExists,
       elapsed_ms: stopHookElapsedMs,
       schema_valid: stopHookSchemaValid,
+    },
+    blackboard_inject_hook: {
+      configured: blackboardHookConfigured,
+      in_hooks_json: blackboardHookInJson,
+      script_exists: blackboardHookScriptExists,
+      elapsed_ms: blackboardHookElapsedMs,
+      schema_valid: blackboardHookSchemaValid,
+    },
+    blackboard_subcard: {
+      exists: bbExists,
+      routes_present: bbRoutesPresent,
+      routes_valid: bbRoutesValid,
+      projects_count: bbRoutesCount,
+      active_slots_count: bbActiveSlots.length,
+      active_slots: bbActiveSlots,
+      oversized_slots: bbOversizedSlots,
+      ok: projectBlackboardOk,
     },
     target_path: primaryProbe.target_path,
     target_exists: primaryProbe.target_exists,
@@ -6563,14 +6737,14 @@ export const TOOLS = [
   {
     name: 'card_log',
     description:
-      '4-in-1 write tool: append immutable timeline entry (with standing: confirmed|tentative|withdrawn|superseded), update <=60-line HANDOFF.md, write to world/ & dossier/ (<=200 lines), or append-only 10->20->30 subcard_state slots (weapons-pack: cairn|gotchas|eval-history; prompt-engine: signals|proposals|history).',
+      '4-in-1 write tool: append immutable timeline entry (with standing: confirmed|tentative|withdrawn|superseded), update <=60-line HANDOFF.md, write to world/ & dossier/ (<=200 lines), or write 10->20->30 subcard_state slots (weapons-pack: cairn|gotchas|eval-history; prompt-engine: signals|proposals|history; project-blackboard: dynamic project slot with active <=2000B rollover & archive).',
     inputSchema: {
       type: 'object',
       properties: {
         target: { type: 'string', enum: ['timeline', 'handoff', 'module', 'subcard_state'] },
         card_id: { type: 'string' },
-        subcard_id: { type: 'string', description: 'Target subcard ID for subcard_state (weapons-pack|prompt-engine).' },
-        slot: { type: 'string', description: 'Allowed state slot (cairn|gotchas|eval-history|signals|proposals|history).' },
+        subcard_id: { type: 'string', description: 'Target subcard ID for subcard_state (weapons-pack|prompt-engine|project-blackboard).' },
+        slot: { type: 'string', description: 'Allowed state slot (weapons-pack: cairn|gotchas|eval-history; prompt-engine: signals|proposals|history; project-blackboard: [a-z0-9][a-z0-9_-]{1,31}).' },
         slug: { type: 'string', description: 'Filename slug for subcard_state entry.' },
         author: { type: 'string' },
         type: { type: 'string', enum: ['新判断', '口径变更', '雷区', '纠正', '架构决定', '卡住', '沉淀', '进化'] },
@@ -6594,7 +6768,7 @@ export const TOOLS = [
         next_step: { type: 'string' },
         confirmed_decisions: { type: 'array', items: { type: 'string' } },
         module_path: { type: 'string', description: 'Relative path under world/ or dossier/.' },
-        mode: { type: 'string', enum: ['overwrite', 'append'] },
+        mode: { type: 'string', enum: ['overwrite', 'append', 'active', 'archive'], description: 'Write mode: overwrite|append for module; active|archive for project-blackboard subcard_state (defaults to active).' },
       },
       required: ['target'],
     },
