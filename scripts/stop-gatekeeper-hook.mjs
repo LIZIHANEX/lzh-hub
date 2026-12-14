@@ -6,8 +6,11 @@
 import fs from 'node:fs';
 
 const MAX_TAIL_BYTES = 196 * 1024;
+const CONTEXT_WARN_BYTES = Number(process.env.LZH_HUB_CONTEXT_WARN_BYTES) || 600 * 1024;
 const BLOCK_REASON =
   '[LZH-hub 赛博盘主硬门禁] 本轮涉及重大改动/推送且尚未完成 cyber-lzh-gatekeeper 独立终审。请立即按 subcards/weapons-pack/methods/skills/cyber-lzh-gatekeeper/SKILL.md 冻结改动与实跑证据执行终审（无授权启子代理时走冷眼清零复核），拿到 VERDICT: PASS（或诚实标 UNRESOLVED）后再交付。';
+const HIGH_WATER_NOTICE =
+  '[LZH-hub 高水位断路器] 当前转录已达 >=600 KB 且本轮未写入 HANDOFF.md，请先调用 card_log(target="handoff") 将未完状态原文落盘 HANDOFF.md，勿靠摘要压缩续命（设 LZH_HUB_CONTEXT_GUARD=0 可关闭）。';
 
 function readStdinSafe(timeoutMs = 20) {
   return new Promise((resolve) => {
@@ -82,13 +85,13 @@ function isAssistantEvent(obj) {
 }
 
 function readCurrentTurnEvents(transcriptPath) {
-  if (!transcriptPath || typeof transcriptPath !== 'string') return [];
+  if (!transcriptPath || typeof transcriptPath !== 'string') return { events: [], transcriptBytes: 0 };
   let fd = null;
   try {
-    if (!fs.existsSync(transcriptPath)) return [];
+    if (!fs.existsSync(transcriptPath)) return { events: [], transcriptBytes: 0 };
     fd = fs.openSync(transcriptPath, 'r');
     const stat = fs.fstatSync(fd);
-    if (!stat.isFile() || stat.size <= 0) return [];
+    if (!stat.isFile() || stat.size <= 0) return { events: [], transcriptBytes: 0 };
     const readSize = Math.min(stat.size, MAX_TAIL_BYTES);
     const offset = Math.max(0, stat.size - readSize);
     const buf = Buffer.allocUnsafe(readSize);
@@ -118,9 +121,12 @@ function readCurrentTurnEvents(transcriptPath) {
         break;
       }
     }
-    return lastUserIdx >= 0 ? events.slice(lastUserIdx) : events;
+    return {
+      events: lastUserIdx >= 0 ? events.slice(lastUserIdx) : events,
+      transcriptBytes: stat.size,
+    };
   } catch {
-    return [];
+    return { events: [], transcriptBytes: 0 };
   } finally {
     if (fd !== null) {
       try {
@@ -243,6 +249,7 @@ function inspectTurnActions(currentTurnEvents) {
   let docWriteBytes = 0;
   let docWriteCjk = 0;
   let triggerByPush = false;
+  let hasHandoffLog = false;
 
   const inspectToolCall = (tc) => {
     if (!tc || typeof tc !== 'object') return;
@@ -254,6 +261,14 @@ function inspectTurnActions(currentTurnEvents) {
       writeToolCount += delta;
       docWriteBytes += docBytes;
       docWriteCjk += docCjk;
+    }
+    if (
+      /update_handoff/i.test(name) ||
+      ((/card_log/i.test(name) || name === 'call_mcp_tool') &&
+        /card_log|handoff/i.test(`${name} ${argsStr}`) &&
+        /"target"\s*:\s*"handoff"|'target'\s*:\s*'handoff'|\btarget\s*[:=]\s*["']?handoff["']?/i.test(argsStr))
+    ) {
+      hasHandoffLog = true;
     }
     if (name === 'run_command' || name === 'mcp_agy-fast_fast_run_checks') {
       if (PUSH_CMD_RE.test(argsStr)) triggerByPush = true;
@@ -282,7 +297,7 @@ function inspectTurnActions(currentTurnEvents) {
 
   const triggerByLargeDoc =
     docWriteBytes >= LARGE_DOC_BYTES_THRESHOLD || docWriteCjk >= LARGE_DOC_CJK_THRESHOLD;
-  return { writeToolCount, triggerByPush, triggerByLargeDoc };
+  return { writeToolCount, triggerByPush, triggerByLargeDoc, hasHandoffLog };
 }
 
 async function run() {
@@ -309,15 +324,17 @@ async function run() {
   }
 
   const lastUserInput = typeof stdinObj.lastUserInput === 'string' ? stdinObj.lastUserInput : '';
-  const currentTurnEvents = readCurrentTurnEvents(stdinObj.transcriptPath);
+  const { events: currentTurnEvents, transcriptBytes } = readCurrentTurnEvents(stdinObj.transcriptPath);
   const lastVerdictIdx = findLastVerdictIndex(currentTurnEvents);
 
   if (lastVerdictIdx >= 0) {
-    const { writeToolCount: postWriteCount, triggerByPush: postPush } = inspectTurnActions(
-      currentTurnEvents.slice(lastVerdictIdx + 1)
-    );
+    const { writeToolCount: postWriteCount, triggerByPush: postPush, hasHandoffLog: postHandoff } =
+      inspectTurnActions(currentTurnEvents.slice(lastVerdictIdx + 1));
     if (postWriteCount > 0 || postPush) {
-      process.stdout.write(JSON.stringify({ decision: 'continue', reason: BLOCK_REASON }));
+      const needHw =
+        process.env.LZH_HUB_CONTEXT_GUARD !== '0' && transcriptBytes >= CONTEXT_WARN_BYTES && !postHandoff;
+      const reason = needHw ? `${BLOCK_REASON}\n${HIGH_WATER_NOTICE}` : BLOCK_REASON;
+      process.stdout.write(JSON.stringify({ decision: 'continue', reason }));
       return;
     }
     process.stdout.write('{}');
@@ -325,10 +342,27 @@ async function run() {
   }
 
   const triggerByUser = /(?:^|\s)\/goal(?:\s|$)|交前审|跑赛博审|赛博盘主/.test(lastUserInput);
-  const { writeToolCount, triggerByPush, triggerByLargeDoc } = inspectTurnActions(currentTurnEvents);
+  const { writeToolCount, triggerByPush, triggerByLargeDoc, hasHandoffLog } =
+    inspectTurnActions(currentTurnEvents);
+  const needHighWaterNotice =
+    process.env.LZH_HUB_CONTEXT_GUARD !== '0' &&
+    transcriptBytes >= CONTEXT_WARN_BYTES &&
+    !hasHandoffLog &&
+    (writeToolCount > 0 ||
+      triggerByPush ||
+      triggerByUser ||
+      triggerByLargeDoc ||
+      /(?:收尾|收口|封箱|交接|总结|完成)/i.test(lastUserInput) ||
+      currentTurnEvents.length > 0);
 
   if (triggerByUser || writeToolCount >= 3 || triggerByPush || triggerByLargeDoc) {
-    process.stdout.write(JSON.stringify({ decision: 'continue', reason: BLOCK_REASON }));
+    const reason = needHighWaterNotice ? `${BLOCK_REASON}\n${HIGH_WATER_NOTICE}` : BLOCK_REASON;
+    process.stdout.write(JSON.stringify({ decision: 'continue', reason }));
+    return;
+  }
+
+  if (needHighWaterNotice) {
+    process.stdout.write(JSON.stringify({ decision: 'continue', reason: HIGH_WATER_NOTICE }));
     return;
   }
 

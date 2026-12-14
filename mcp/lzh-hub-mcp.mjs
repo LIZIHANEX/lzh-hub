@@ -29,6 +29,23 @@ const TIMELINE_TYPES = new Set([
   '进化',
 ]);
 
+const INVISIBLE_UNICODE_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\u{E0000}-\u{E007F}]/gu;
+
+function stripInvisibleUnicode(input) {
+  const raw = String(input ?? '');
+  let count = 0;
+  const text = raw.replace(INVISIBLE_UNICODE_RE, () => {
+    count += 1;
+    return '';
+  });
+  return { text, count };
+}
+
+function countInvisibleUnicode(input) {
+  const m = String(input ?? '').match(INVISIBLE_UNICODE_RE);
+  return m ? m.length : 0;
+}
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -3089,6 +3106,8 @@ function handleSwitchCard(ctx, args = {}) {
 }
 
 const STANDING_VALUES = new Set(['confirmed', 'tentative', 'withdrawn', 'superseded']);
+const ORIGIN_VALUES = new Set(['user_explicit', 'verified_local', 'external_web', 'tool_output']);
+const TRUST_TIER_VALUES = new Set(['trusted', 'unverified', 'untrusted']);
 
 function handleAppendTimeline(ctx, args = {}) {
   const indexPath = path.join(ctx.vaultRoot, 'hub.index.json');
@@ -3121,17 +3140,36 @@ function handleAppendTimeline(ctx, args = {}) {
     throw new Error(`INVALID_STANDING: "${standing}" not in [confirmed|tentative|withdrawn|superseded]`);
   }
 
-  const author = assertSafeSegment(String(args.author || 'AI'), 'author').replace(/\s+/g, '');
-  const shortTitle = assertSafeSegment(String(args.short_title || ''), 'short_title').replace(/\s+/g, '');
-  const obsoletes = String(args.obsoletes || '无').trim() || '无';
-  const quote = String(args.quote || '').trim();
-  const change = String(args.change || '').trim();
-  const sourceRef = String(args.source_ref || '').trim();
+  const origin = args.origin ? String(args.origin).trim().toLowerCase() : 'verified_local';
+  if (!ORIGIN_VALUES.has(origin)) {
+    throw new Error(`INVALID_ORIGIN: "${origin}" not in [user_explicit|verified_local|external_web|tool_output]`);
+  }
+  const trustTier = args.trust_tier ? String(args.trust_tier).trim().toLowerCase() : 'trusted';
+  if (!TRUST_TIER_VALUES.has(trustTier)) {
+    throw new Error(`INVALID_TRUST_TIER: "${trustTier}" not in [trusted|unverified|untrusted]`);
+  }
+
+  let strippedInvisibleCount = 0;
+  const cleanField = (val) => {
+    const r = stripInvisibleUnicode(val);
+    strippedInvisibleCount += r.count;
+    return r.text;
+  };
+
+  const author = assertSafeSegment(cleanField(String(args.author || 'AI')), 'author').replace(/\s+/g, '');
+  const shortTitle = assertSafeSegment(cleanField(String(args.short_title || '')), 'short_title').replace(/\s+/g, '');
+  const obsoletes = cleanField(String(args.obsoletes || '无')).trim() || '无';
+  const quote = cleanField(String(args.quote || '')).trim();
+  const change = cleanField(String(args.change || '')).trim();
+  const sourceRef = cleanField(String(args.source_ref || '')).trim();
+  const lineageId = args.lineage_id ? cleanField(String(args.lineage_id)).trim() : '';
+  const invalidAt = args.invalid_at ? cleanField(String(args.invalid_at)).trim() : '';
+  const supersededBy = args.superseded_by ? cleanField(String(args.superseded_by)).trim() : '';
   if (!quote || !change) {
     throw new Error('MISSING_FIELDS: quote and change are required');
   }
 
-  const combined = `${author}\n${shortTitle}\n${obsoletes}\n${quote}\n${change}\n${sourceRef}`;
+  const combined = `${author}\n${shortTitle}\n${obsoletes}\n${quote}\n${change}\n${sourceRef}\n${lineageId}`;
   const privacyHits = scanPrivacyAndSecrets(combined);
   if (privacyHits.length > 0) {
     throw new Error(`PRIVACY_OR_SECRET_BLOCKED: detected [${privacyHits.join(', ')}]`);
@@ -3158,7 +3196,12 @@ function handleAppendTimeline(ctx, args = {}) {
     `作废旧条：${obsoletes}`,
     `原话：${quote}`,
     `怎么改：${change}`,
+    `origin：${origin}`,
+    `trust_tier：${trustTier}`,
   ];
+  if (lineageId) lines.push(`lineage_id：${lineageId}`);
+  if (invalidAt) lines.push(`invalid_at：${invalidAt}`);
+  if (supersededBy) lines.push(`superseded_by：${supersededBy}`);
   if (sourceRef) lines.push(`source_ref：${sourceRef}`);
   lines.push('');
   const content = lines.join('\n');
@@ -3172,6 +3215,12 @@ function handleAppendTimeline(ctx, args = {}) {
     ok: true,
     card_id: cardId,
     standing,
+    origin,
+    trust_tier: trustTier,
+    ...(lineageId ? { lineage_id: lineageId } : {}),
+    ...(invalidAt ? { invalid_at: invalidAt } : {}),
+    ...(supersededBy ? { superseded_by: supersededBy } : {}),
+    stripped_invisible_count: strippedInvisibleCount,
     filename,
     path: fullPath,
     sha256: sha256Text(readback),
@@ -3822,6 +3871,9 @@ function handleUpdateHandoff(ctx, args = {}) {
     throw new Error('MISSING_FIELDS: content (or structured goal/done/pitfalls/next_step) is required');
   }
 
+  const cleanedHandoff = stripInvisibleUnicode(body);
+  body = cleanedHandoff.text;
+
   const lineCount = body.replace(/\n$/, '').split('\n').length;
   if (lineCount > 60) {
     throw new Error(`HANDOFF_LINES_EXCEEDED: ${lineCount} lines exceeds max 60 lines`);
@@ -3845,6 +3897,7 @@ function handleUpdateHandoff(ctx, args = {}) {
     path: handoffPath,
     lines: lineCount,
     sha256: readbackSha,
+    stripped_invisible_count: cleanedHandoff.count,
     handoff_summary: extractHandoffSummary(cardDir, 500),
     index_sha256: idxRes?.sha256 || null,
   };
@@ -3871,6 +3924,16 @@ function handleWriteModule(ctx, args = {}) {
   }
 
   let modRel = assertSafeRelativePath(String(args.module_path || '').trim()).replace(/^\/+/, '');
+  const reqOrigin = args.origin ? String(args.origin).trim().toLowerCase() : '';
+  const reqTrust = args.trust_tier ? String(args.trust_tier).trim().toLowerCase() : '';
+  if (
+    (reqTrust === 'untrusted' || reqOrigin === 'external_web') &&
+    (modRel === 'profile/core.md' || modRel.startsWith('methods/') || modRel.includes('/methods/'))
+  ) {
+    throw new Error(
+      `UNTRUSTED_ORIGIN_BLOCK: origin="${reqOrigin || 'unspecified'}" trust_tier="${reqTrust || 'unspecified'}" cannot write to "${modRel}"`
+    );
+  }
   if (!modRel.startsWith('world/') && !modRel.startsWith('dossier/')) {
     throw new Error(
       `CONTROLLED_MODULE_LOCK: card_log(target="module") only permits world/ and dossier/ (got "${modRel}"); use card_distill for profile/core.md`
@@ -3882,7 +3945,8 @@ function handleWriteModule(ctx, args = {}) {
   const targetPath = assertWithinRoot(cardDir, path.join(cardDir, ...modRel.split('/')));
   assertNotStarterTarget(ctx.pluginRoot, targetPath, cardId);
 
-  const rawContent = String(args.content ?? '').replace(/\r\n/g, '\n');
+  const cleanedModule = stripInvisibleUnicode(String(args.content ?? '').replace(/\r\n/g, '\n'));
+  const rawContent = cleanedModule.text;
   if (!rawContent.trim()) {
     throw new Error('MISSING_FIELDS: content is required for target="module"');
   }
@@ -3937,6 +4001,7 @@ function handleWriteModule(ctx, args = {}) {
     path: targetPath,
     lines: lineCount,
     sha256: actualSha,
+    stripped_invisible_count: cleanedModule.count,
     backup_path: backupPath,
     index_sha256: idxRes?.sha256 || null,
   };
@@ -4189,6 +4254,13 @@ function handlePromoteStaging(ctx, args = {}) {
   }
 
   const meta = readJsonFile(proposalMetaPath);
+  const promoteOrigin = String(args.origin || meta.origin || '').trim().toLowerCase();
+  const promoteTrust = String(args.trust_tier || meta.trust_tier || '').trim().toLowerCase();
+  if ((promoteTrust === 'untrusted' || promoteOrigin === 'external_web') && args.manual_origin_override !== true) {
+    throw new Error(
+      `UNTRUSTED_ORIGIN_BLOCK: origin="${promoteOrigin || 'unspecified'}" trust_tier="${promoteTrust || 'unspecified'}" cannot promote profile/core.md`
+    );
+  }
   const cardId = assertSafeSegment(meta.card_id, 'card_id');
   if (args.card_id && assertSafeSegment(args.card_id, 'card_id') !== cardId) {
     throw new Error(`CARD_ID_MISMATCH: proposal is for "${cardId}", got "${args.card_id}"`);
@@ -5712,7 +5784,8 @@ function handleWriteSubcardState(ctx, args = {}) {
   if (!cleanSlug || /^\.+$/.test(cleanSlug)) {
     throw new Error('INVALID_SLUG: slug is required');
   }
-  const content = String(args.content || '').trim();
+  const cleanedSub = stripInvisibleUnicode(String(args.content || ''));
+  const content = cleanedSub.text.trim();
   if (!content) {
     throw new Error('MISSING_CONTENT: content is required for subcard_state');
   }
@@ -5760,6 +5833,7 @@ function handleWriteSubcardState(ctx, args = {}) {
     relative_path: `subcards/${subcardId}/state/${slot}/${filename}`,
     path: fullPath,
     sha256: readbackSha,
+    stripped_invisible_count: cleanedSub.count,
     evolution_notice: evolutionNotice,
   };
 }
@@ -5856,6 +5930,13 @@ async function handleDoctor(ctx, args = {}) {
     'profile/persona_deep.md',
     'dossier/playbook_sop.md',
   ]);
+  const invisibleFiles = [];
+  let invisibleTotalHits = 0;
+  const docBloatWarnings = [];
+  const staleMemoryWarnings = [];
+  const docBloatPrefixRe = /^(?:boxes|world|dossier)\//;
+  const stalePrefixRe = /^(?:world|timeline)\//;
+  const staleCutoffMs = Date.now() - 90 * 24 * 3600 * 1000;
   if (fs.existsSync(activeCardDir)) {
     for (const f of walkLocalPosixFiles(activeCardDir)) {
       const fp = path.join(activeCardDir, ...f.path.split('/'));
@@ -5867,6 +5948,37 @@ async function handleDoctor(ctx, args = {}) {
           privacyScannedFiles += 1;
           if (scanPrivacyAndSecrets(txt).length > 0) privacyHitsCount += 1;
           if (ssotTargets.has(f.path)) ssotCache.set(f.path, txt);
+          if (f.path.endsWith('.md')) {
+            const invCount = countInvisibleUnicode(txt);
+            if (invCount > 0) {
+              invisibleTotalHits += invCount;
+              invisibleFiles.push({ file: f.path, count: invCount });
+            }
+            if (docBloatPrefixRe.test(f.path) && !f.path.toLowerCase().endsWith('/readme.md')) {
+              const linesArr = txt.trimEnd().split(/\r?\n/);
+              const lc = linesArr.length;
+              if (lc > 200) {
+                docBloatWarnings.push({ file: f.path, lines: lc, reason: 'exceeds_200_lines' });
+              } else if (lc > 100) {
+                const head25 = linesArr.slice(0, 25).join('\n');
+                if (!/^##\s+|目录|\bTOC\b/im.test(head25)) {
+                  docBloatWarnings.push({ file: f.path, lines: lc, reason: 'over_100_lines_missing_toc' });
+                }
+              }
+            }
+            if (stalePrefixRe.test(f.path)) {
+              const bn = path.basename(f.path).toLowerCase();
+              if (bn !== 'readme.md' && bn !== 'handoff.md') {
+                const mtimeMs = fs.statSync(fp).mtimeMs;
+                if (mtimeMs < staleCutoffMs) {
+                  staleMemoryWarnings.push({
+                    file: f.path,
+                    age_days: Math.floor((Date.now() - mtimeMs) / (24 * 3600 * 1000)),
+                  });
+                }
+              }
+            }
+          }
         } else {
           mainCardBytes += fs.statSync(fp).size;
         }
@@ -6062,6 +6174,7 @@ async function handleDoctor(ctx, args = {}) {
     cardReadBytes <= 9600 &&
     skillRoutingOk &&
     ssotDriftOk &&
+    invisibleTotalHits === 0 &&
     (subcardSummary.subcards.length === 0 || allSubcardsOk)
       ? 'HEALTHY'
       : 'WARN';
@@ -6153,6 +6266,12 @@ async function handleDoctor(ctx, args = {}) {
       checked_files: ssotCheckedFiles,
       drifts: ssotDrifts,
     },
+    invisible_unicode_hits: {
+      total_hits: invisibleTotalHits,
+      files: invisibleFiles,
+    },
+    doc_bloat_warnings: docBloatWarnings,
+    stale_memory_warnings: staleMemoryWarnings,
     runtime: {
       node_version: process.version,
       platform: process.platform,
@@ -6225,12 +6344,125 @@ async function handleCardSync(ctx, args = {}) {
   throw new Error(`INVALID_SYNC_ACTION: "${action}" must be pull|push`);
 }
 
+function handleQuarantineTimeline(ctx, args = {}) {
+  const indexPath = path.join(ctx.vaultRoot, 'hub.index.json');
+  const indexData = fs.existsSync(indexPath) ? readJsonFile(indexPath) : null;
+  const cardId = args.card_id
+    ? assertSafeSegment(args.card_id, 'card_id')
+    : (indexData?.active_card || 'starter-disc');
+
+  assertNotStarterTarget(ctx.pluginRoot, null, cardId);
+  const cardDir = assertWithinRoot(ctx.vaultRoot, path.join(ctx.vaultRoot, 'cards', cardId));
+  assertNotStarterTarget(ctx.pluginRoot, cardDir, cardId);
+
+  const manifestPath = path.join(cardDir, 'card.json');
+  if (!fs.existsSync(manifestPath)) {
+    throw new Error(`CARD_NOT_FOUND: ${cardId}`);
+  }
+  const manifest = readJsonFile(manifestPath);
+  if (manifest.readonly === true) {
+    throw new Error(`READONLY_CARD_LOCK: cannot quarantine readonly card "${cardId}"`);
+  }
+
+  const targetLineage = args.lineage_id ? String(args.lineage_id).trim() : '';
+  const targetEntry = args.entry_id ? String(args.entry_id).trim() : '';
+  const reason = args.reason ? stripInvisibleUnicode(String(args.reason)).text.trim() : '';
+  if (!targetLineage && !targetEntry) {
+    throw new Error('MISSING_FIELDS: lineage_id or entry_id is required for action="quarantine"');
+  }
+
+  const timelineDir = assertWithinRoot(ctx.vaultRoot, path.join(cardDir, 'timeline'));
+  if (!fs.existsSync(timelineDir)) {
+    return {
+      ok: true,
+      action: 'quarantine',
+      card_id: cardId,
+      quarantined_count: 0,
+      quarantined_files: [],
+    };
+  }
+
+  const files = fs
+    .readdirSync(timelineDir)
+    .filter((f) => {
+      const l = f.toLowerCase();
+      return l.endsWith('.md') && l !== 'readme.md' && l !== 'handoff.md';
+    })
+    .sort();
+
+  const items = files.map((file) => {
+    const fullPath = assertWithinRoot(ctx.vaultRoot, path.join(timelineDir, file));
+    const content = fs.readFileSync(fullPath, 'utf8');
+    const linMatch = content.match(/^lineage_id[：:]\s*(.+)$/im);
+    return { file, fullPath, content, lineageId: linMatch ? linMatch[1].trim() : '' };
+  });
+
+  const matchedLineages = new Set();
+  if (targetLineage) matchedLineages.add(targetLineage);
+  if (targetEntry) {
+    for (const it of items) {
+      const stem = it.file.replace(/\.md$/i, '');
+      if (it.file === targetEntry || stem === targetEntry || it.file.includes(targetEntry)) {
+        if (it.lineageId) matchedLineages.add(it.lineageId);
+      }
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const quarantinedFiles = [];
+  for (const it of items) {
+    const stem = it.file.replace(/\.md$/i, '');
+    const entryHit =
+      Boolean(targetEntry) && (it.file === targetEntry || stem === targetEntry || it.file.includes(targetEntry));
+    const lineageHit = Boolean(it.lineageId) && matchedLineages.has(it.lineageId);
+    if (!entryHit && !lineageHit) continue;
+
+    let next = it.content.replace(/\r\n/g, '\n');
+    if (/^(?:立场|standing)[：:]\s*.+$/im.test(next)) {
+      next = next.replace(/^(?:立场|standing)[：:]\s*.+$/im, '立场：withdrawn');
+    } else {
+      next = `立场：withdrawn\n${next}`;
+    }
+    if (/^invalid_at[：:]\s*.+$/im.test(next)) {
+      next = next.replace(/^invalid_at[：:]\s*.+$/im, `invalid_at：${nowIso}`);
+    } else {
+      next = next.trimEnd() + `\ninvalid_at：${nowIso}\n`;
+    }
+    if (reason) {
+      if (/^quarantine_reason[：:]\s*.+$/im.test(next)) {
+        next = next.replace(/^quarantine_reason[：:]\s*.+$/im, `quarantine_reason：${reason}`);
+      } else {
+        next = next.trimEnd() + `\nquarantine_reason：${reason}\n`;
+      }
+    }
+    writeUtf8NoBom(it.fullPath, next.trimEnd() + '\n');
+    quarantinedFiles.push(it.file);
+  }
+
+  if (quarantinedFiles.length > 0) {
+    refreshCardIndex(cardDir);
+    refreshPendingEvolutionNotice(ctx);
+  }
+
+  return {
+    ok: true,
+    action: 'quarantine',
+    card_id: cardId,
+    lineage_id: targetLineage || null,
+    entry_id: targetEntry || null,
+    invalid_at: nowIso,
+    quarantined_count: quarantinedFiles.length,
+    quarantined_files: quarantinedFiles,
+  };
+}
+
 function handleCardDistill(ctx, args = {}) {
   const action = String(args.action || '').trim().toLowerCase();
   if (action === 'stage') return handleStageDistill(ctx, args);
   if (action === 'promote') return handlePromoteStaging(ctx, args);
   if (action === 'prune') return handlePruneTimeline(ctx, args);
-  throw new Error(`INVALID_DISTILL_ACTION: "${action}" must be stage|promote|prune`);
+  if (action === 'quarantine') return handleQuarantineTimeline(ctx, args);
+  throw new Error(`INVALID_DISTILL_ACTION: "${action}" must be stage|promote|prune|quarantine`);
 }
 
 export const TOOLS = [
@@ -6348,6 +6580,11 @@ export const TOOLS = [
         quote: { type: 'string' },
         change: { type: 'string' },
         source_ref: { type: 'string' },
+        origin: { type: 'string', enum: ['user_explicit', 'verified_local', 'external_web', 'tool_output'] },
+        trust_tier: { type: 'string', enum: ['trusted', 'unverified', 'untrusted'] },
+        lineage_id: { type: 'string' },
+        invalid_at: { type: 'string' },
+        superseded_by: { type: 'string' },
         content: { type: 'string' },
         host_model: { type: 'string' },
         device: { type: 'string' },
@@ -6401,7 +6638,7 @@ export const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['stage', 'promote', 'prune'] },
+        action: { type: 'string', enum: ['stage', 'promote', 'prune', 'quarantine'] },
         card_id: { type: 'string' },
         proposed_core_md: { type: 'string' },
         deletion_table: {
@@ -6420,8 +6657,13 @@ export const TOOLS = [
         proposal_file: { type: 'string' },
         user_confirmed_hao: { type: 'boolean' },
         user_confirm_quote: { type: 'string' },
+        origin: { type: 'string', enum: ['user_explicit', 'verified_local', 'external_web', 'tool_output'] },
+        trust_tier: { type: 'string', enum: ['trusted', 'unverified', 'untrusted'] },
         max_age_days: { type: 'number' },
         dry_run: { type: 'boolean' },
+        lineage_id: { type: 'string' },
+        entry_id: { type: 'string' },
+        reason: { type: 'string' },
       },
       required: ['action'],
     },
@@ -6527,11 +6769,26 @@ async function handleJsonRpcRequest(msg) {
       },
     };
   }
+  if (method === 'server/discover') {
+    return {
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: '2026-07-28',
+        serverInfo: { name: SERVER_NAME, version: PLAYER_VERSION },
+        capabilities: { tools: {}, resources: {} },
+      },
+    };
+  }
   if (method === 'ping') {
     return { jsonrpc: '2.0', id, result: {} };
   }
   if (method === 'tools/list') {
-    return { jsonrpc: '2.0', id, result: { tools: TOOLS } };
+    return {
+      jsonrpc: '2.0',
+      id,
+      result: { tools: [...TOOLS].sort((a, b) => a.name.localeCompare(b.name)) },
+    };
   }
   if (method === 'resources/list') {
     return {
