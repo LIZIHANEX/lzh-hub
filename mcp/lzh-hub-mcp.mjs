@@ -33,6 +33,13 @@ const readCcrEntry = (...args) => {
   return ccrEngine.readCcrEntry(...args);
 };
 
+let harmonyBridge = null;
+try {
+  harmonyBridge = await import('./harmony-bridge.mjs');
+} catch {
+  // Single-file fallback when minimal mount probes omit sibling harmony-bridge.mjs.
+}
+
 const execFileAsync = promisify(execFile);
 
 export const PLAYER_VERSION = '0.0.3';
@@ -3635,8 +3642,19 @@ function handleCreateCard(ctx, args = {}) {
       }
     }
 
-    // Atomic move into cards/<card_id>
-    fs.renameSync(tmpStageDir, destCardDir);
+    // Atomic move into cards/<card_id> (short sync retry on win32 AV lock EPERM/EBUSY)
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        fs.renameSync(tmpStageDir, destCardDir);
+        break;
+      } catch (renErr) {
+        if ((renErr?.code === 'EPERM' || renErr?.code === 'EBUSY' || renErr?.code === 'EACCES') && attempt < 4) {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+          continue;
+        }
+        throw renErr;
+      }
+    }
     promotedCardDir = true;
 
     const indexData = existingIndex
@@ -6484,6 +6502,17 @@ async function handleDoctor(ctx, args = {}) {
       ? 'HEALTHY'
       : 'WARN';
 
+  const hbActive = harmonyBridge ? harmonyBridge.shouldUseHarmonyBridge(ctx, args) : false;
+  let harmonyBridgeStatus = {
+    active: false,
+    script_exists: fs.existsSync(path.join(pluginRoot, 'mcp', 'harmony-bridge.mjs')),
+    loopback_only: true,
+    zero_overhead_skipped: true,
+  };
+  if (hbActive && harmonyBridge) {
+    harmonyBridgeStatus = await harmonyBridge.probeHarmonyBridge(ctx, args);
+  }
+
   return {
     ok: true,
     action: 'doctor',
@@ -6493,6 +6522,7 @@ async function handleDoctor(ctx, args = {}) {
     tools_ok: toolsOk,
     eager_tool: 'card_read',
     tool_names: toolNames,
+    harmony_bridge: harmonyBridgeStatus,
     skill_routing: {
       router_15_exists: router15Exists,
       router_15_lines: router15Lines,
@@ -6672,9 +6702,18 @@ function handleCardLog(ctx, args = {}) {
 
 async function handleCardSync(ctx, args = {}) {
   const action = String(args.action || 'pull').trim().toLowerCase();
-  if (action === 'pull') return await handlePullLatest(ctx, args);
-  if (action === 'push') return await handlePushSync(ctx, args);
-  throw new Error(`INVALID_SYNC_ACTION: "${action}" must be pull|push`);
+  let hbProbe = null;
+  if (harmonyBridge && harmonyBridge.shouldUseHarmonyBridge(ctx, args)) {
+    hbProbe = await harmonyBridge.probeHarmonyBridge(ctx, { timeout_tier: 'sync_meta', ...args });
+  }
+  let res;
+  if (action === 'pull') res = await handlePullLatest(ctx, args);
+  else if (action === 'push') res = await handlePushSync(ctx, args);
+  else throw new Error(`INVALID_SYNC_ACTION: "${action}" must be pull|push`);
+  if (hbProbe && res && typeof res === 'object' && !Array.isArray(res)) {
+    res.harmony_bridge = hbProbe;
+  }
+  return res;
 }
 
 function handleQuarantineTimeline(ctx, args = {}) {
@@ -6789,13 +6828,221 @@ function handleQuarantineTimeline(ctx, args = {}) {
   };
 }
 
+function sanitizeWithPrivacyRules(text) {
+  let out = String(text ?? '');
+  let redactCount = 0;
+  for (const rule of PRIVACY_SCAN_RULES) {
+    const flags = rule.re.flags.includes('g') ? rule.re.flags : `${rule.re.flags}g`;
+    const gRe = new RegExp(rule.re.source, flags);
+    if (rule.useNumericSrc) {
+      const masked = stripHashesAndGenericUuidsForNumericPii(out);
+      if (rule.re.test(masked)) {
+        out = out.replace(gRe, (m) => {
+          if (/^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/.test(m)) return m;
+          redactCount += 1;
+          return `[REDACTED:${rule.name}]`;
+        });
+      }
+    } else {
+      out = out.replace(gRe, () => {
+        redactCount += 1;
+        return `[REDACTED:${rule.name}]`;
+      });
+    }
+  }
+  return { text: out, redactCount };
+}
+
+function classifyFailureSignature(text) {
+  const rules = [
+    { key: 'network_timeout_retry', label: '网络/代理超时与重试自救', re: /超时|timeout|timed out|proxy|代理|clone|network|connect/i },
+    { key: 'hook_schema_regression', label: 'Hook 协议与防抖回归', re: /hook|preinvocation|pretooluse|stop|clixml|user_markdown|spawn|jitter/i },
+    { key: 'privacy_sync_guard', label: '隐私脱敏与同步净度门禁', re: /privacy|secret|token|sync-state|leak|泄露|脱敏/i },
+    { key: 'scope_rule_correction', label: '规则纠偏与范围遗漏', re: /纠正|雷区|口径|漏项|偏移|稀释|回滚|擅自|越权|严禁/i },
+    { key: 'test_runtime_failure', label: '测试/运行异常报错', re: /test|assert|exit\s*code|fail|failed|error|crash|traceback|卡住|卡壳|重试/i },
+  ];
+  for (const r of rules) {
+    if (r.re.test(text)) return r;
+  }
+  return null;
+}
+
+function handleMineFailures(ctx, args = {}) {
+  const indexPath = path.join(ctx.vaultRoot, 'hub.index.json');
+  const indexData = fs.existsSync(indexPath) ? readJsonFile(indexPath) : null;
+  const cardId = args.card_id
+    ? assertSafeSegment(args.card_id, 'card_id')
+    : (indexData?.active_card || 'starter-disc');
+
+  assertNotStarterTarget(ctx.pluginRoot, null, cardId);
+  const cardDir = assertWithinRoot(ctx.vaultRoot, path.join(ctx.vaultRoot, 'cards', cardId));
+  assertNotStarterTarget(ctx.pluginRoot, cardDir, cardId);
+  const manifestPath = path.join(cardDir, 'card.json');
+  if (!fs.existsSync(manifestPath)) {
+    throw new Error(`CARD_NOT_FOUND: ${cardId}`);
+  }
+  const minOccurrences = Math.max(2, Number.parseInt(String(args.min_occurrences || 2), 10) || 2);
+
+  const records = [];
+  const tlDir = path.join(cardDir, 'timeline');
+  if (fs.existsSync(tlDir)) {
+    const tlFiles = fs.readdirSync(tlDir).filter((f) => {
+      const l = f.toLowerCase();
+      return l.endsWith('.md') && l !== 'readme.md' && l !== 'handoff.md';
+    }).sort();
+    for (const file of tlFiles) {
+      const fp = assertWithinRoot(cardDir, path.join(tlDir, file));
+      const raw = fs.readFileSync(fp, 'utf8');
+      const st = raw.match(/^(?:立场|standing)[：:]\s*([A-Za-z_-]+)/im)?.[1]?.trim().toLowerCase() || 'confirmed';
+      if (st === 'superseded' || st === 'withdrawn') continue;
+      const typ = raw.match(/^类型[：:]\s*(.+)$/m)?.[1]?.trim() || '';
+      const isFailureType = /^(?:卡住|纠正|雷区|口径变更)$/.test(typ);
+      const isFailureText = /卡住|卡壳|纠正|重试|连败|超时|timeout|retry|fail|error|blocked|conflict/i.test(raw);
+      if (isFailureType || isFailureText) {
+        records.push({ source: `timeline/${file}`, type: typ || '模式', raw });
+      }
+    }
+  }
+
+  if (args.log_path && String(args.log_path).trim()) {
+    const rawLogArg = String(args.log_path).trim();
+    if (rawLogArg.includes('..') || rawLogArg.includes('\0')) {
+      throw new Error(`PATH_TRAVERSAL_BLOCKED: unsafe log_path "${rawLogArg}"`);
+    }
+    const candidateLog = path.isAbsolute(rawLogArg)
+      ? path.resolve(rawLogArg)
+      : path.resolve(ctx.vaultRoot, rawLogArg);
+    const homeDir = getLzhHubHomeDir();
+    let allowedLogPath = null;
+    try {
+      allowedLogPath = assertWithinRoot(ctx.vaultRoot, candidateLog);
+    } catch {
+      allowedLogPath = assertWithinRoot(homeDir, candidateLog);
+    }
+    if (!fs.existsSync(allowedLogPath) || !fs.statSync(allowedLogPath).isFile()) {
+      throw new Error(`LOG_PATH_NOT_FOUND: ${rawLogArg}`);
+    }
+    const logLines = fs.readFileSync(allowedLogPath, 'utf8').split(/\r?\n/);
+    logLines.forEach((line, idx) => {
+      if (/卡住|卡壳|纠正|重试|连败|超时|timeout|retry|fail|error|fatal|blocked/i.test(line)) {
+        records.push({ source: `log:${idx + 1}`, type: 'log_hit', raw: line });
+      }
+    });
+  }
+
+  let totalRedacted = 0;
+  const clustersMap = new Map();
+  for (const rec of records) {
+    const sig = classifyFailureSignature(rec.raw);
+    if (!sig) continue;
+    const cleaned = sanitizeWithPrivacyRules(stripInvisibleUnicode(rec.raw).text);
+    totalRedacted += cleaned.redactCount;
+    const excerpt = cleaned.text.replace(/\s+/g, ' ').trim().slice(0, 140);
+    if (!clustersMap.has(sig.key)) {
+      clustersMap.set(sig.key, { key: sig.key, label: sig.label, occurrences: [] });
+    }
+    clustersMap.get(sig.key).occurrences.push({ source: rec.source, type: rec.type, excerpt });
+  }
+
+  const clusters = [...clustersMap.values()]
+    .filter((c) => c.occurrences.length >= minOccurrences)
+    .sort((a, b) => b.occurrences.length - a.occurrences.length);
+
+  if (args.dry_run === true) {
+    return {
+      ok: true,
+      action: 'mine_failures',
+      dry_run: true,
+      card_id: cardId,
+      scanned_records: records.length,
+      clusters_found: clusters.length,
+      clusters,
+      redacted_hits: totalRedacted,
+      core_untouched: true,
+    };
+  }
+
+  const stagingDir = assertWithinRoot(ctx.vaultRoot, path.join(ctx.vaultRoot, 'staging'));
+  fs.mkdirSync(stagingDir, { recursive: true });
+  const now = formatNowLocal();
+  let stamp = now.idStamp;
+  let proposalBase = `proposal_mine_${cardId}_${stamp}`;
+  if (fs.existsSync(path.join(stagingDir, `${proposalBase}.md`))) {
+    stamp = `${now.idStamp}_${crypto.randomBytes(2).toString('hex')}`;
+    proposalBase = `proposal_mine_${cardId}_${stamp}`;
+  }
+  const proposalMdPath = assertWithinRoot(ctx.vaultRoot, path.join(stagingDir, `${proposalBase}.md`));
+  const proposalMetaPath = assertWithinRoot(ctx.vaultRoot, path.join(stagingDir, `${proposalBase}.meta.json`));
+
+  const draftRulesMd = clusters.length > 0
+    ? clusters.map((c, i) => `${i + 1}. **${c.label}**（命中 ${c.occurrences.length} 次）：固化传感器/预检规避同类卡壳，证据见 \`${c.occurrences.slice(0, 3).map((o) => o.source).join(', ')}\`。`).join('\n')
+    : '- （未发现同类 ≥2 次高频卡壳/纠正模式）';
+  const deletionRowsMd = clusters.length > 0
+    ? clusters.map((c) => `| 散落同类记录(${c.key}, ${c.occurrences.length}次) | 合并归档草案 | 提炼为候选单条纪律并保留原日记可追溯 |`).join('\n')
+    : '| 无 | 保留现状 | 未达最小聚类阈值 |';
+
+  const draftBody = [
+    `# 离线失败挖掘候选草案：${proposalBase}（未进 core.md）`,
+    '',
+    `- 目标卡：\`${cardId}\`｜生成时间：${now.dateTime}｜脱敏打码数：${totalRedacted}`,
+    `- 扫描记录：${records.length} 条｜聚类命中（≥${minOccurrences} 次）：${clusters.length} 组`,
+    '',
+    '## 一、候选规则草稿（仅供审查，严禁绕过双闸写 core.md）',
+    draftRulesMd,
+    '',
+    '## 二、改版删除 / 变更对照表',
+    '| 目标条目 | 动作 | 理由 |',
+    '|---|---|---|',
+    deletionRowsMd,
+    '',
+  ].join('\n');
+
+  const safeBody = sanitizeWithPrivacyRules(draftBody);
+  totalRedacted += safeBody.redactCount;
+  if (scanPrivacyAndSecrets(safeBody.text).length > 0) {
+    throw new Error('PRIVACY_OR_SECRET_BLOCKED: mined draft failed post-redaction scan');
+  }
+  writeUtf8NoBom(proposalMdPath, safeBody.text);
+  writeUtf8NoBom(
+    proposalMetaPath,
+    JSON.stringify(
+      {
+        schema_version: `lzh-mine-failures/${PLAYER_VERSION}`,
+        proposal_id: proposalBase,
+        card_id: cardId,
+        created_at: now.iso,
+        scanned_records: records.length,
+        clusters_found: clusters.length,
+        redacted_hits: totalRedacted,
+        core_untouched: true,
+      },
+      null,
+      2
+    ) + '\n'
+  );
+
+  return {
+    ok: true,
+    action: 'mine_failures',
+    card_id: cardId,
+    scanned_records: records.length,
+    clusters_found: clusters.length,
+    clusters,
+    staged_proposal_file: `staging/${proposalBase}.md`,
+    staged_meta_file: `staging/${proposalBase}.meta.json`,
+    redacted_hits: totalRedacted,
+    core_untouched: true,
+  };
+}
+
 function handleCardDistill(ctx, args = {}) {
   const action = String(args.action || '').trim().toLowerCase();
   if (action === 'stage') return handleStageDistill(ctx, args);
   if (action === 'promote') return handlePromoteStaging(ctx, args);
   if (action === 'prune') return handlePruneTimeline(ctx, args);
   if (action === 'quarantine') return handleQuarantineTimeline(ctx, args);
-  throw new Error(`INVALID_DISTILL_ACTION: "${action}" must be stage|promote|prune|quarantine`);
+  if (action === 'mine_failures') return handleMineFailures(ctx, args);
+  throw new Error(`INVALID_DISTILL_ACTION: "${action}" must be stage|promote|prune|quarantine|mine_failures`);
 }
 
 export const TOOLS = [
@@ -6974,7 +7221,7 @@ export const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['stage', 'promote', 'prune', 'quarantine'] },
+        action: { type: 'string', enum: ['stage', 'promote', 'prune', 'quarantine', 'mine_failures'] },
         card_id: { type: 'string' },
         proposed_core_md: { type: 'string' },
         deletion_table: {
@@ -6996,6 +7243,8 @@ export const TOOLS = [
         origin: { type: 'string', enum: ['user_explicit', 'verified_local', 'external_web', 'tool_output'] },
         trust_tier: { type: 'string', enum: ['trusted', 'unverified', 'untrusted'] },
         max_age_days: { type: 'number' },
+        log_path: { type: 'string', description: 'Optional relative/home log file path for action="mine_failures".' },
+        min_occurrences: { type: 'number', description: 'Minimum cluster frequency for action="mine_failures" (default 2).' },
         dry_run: { type: 'boolean' },
         lineage_id: { type: 'string' },
         entry_id: { type: 'string' },

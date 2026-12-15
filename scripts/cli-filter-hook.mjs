@@ -101,7 +101,7 @@ async function main() {
           ? toolInput.command
           : '';
 
-  if (!cmd.trim() || cmd.includes('cli-filter-runner.mjs') || isTrivialReadonlyCommand(cmd)) {
+  if (!cmd.trim() || cmd.length > 8192 || cmd.includes('cli-filter-runner.mjs') || isTrivialReadonlyCommand(cmd)) {
     process.stdout.write(ALLOW_ONLY);
     return;
   }
