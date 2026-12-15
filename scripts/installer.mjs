@@ -483,7 +483,13 @@ export function runInstall(options = {}) {
   if (fs.existsSync(path.join(PLAYER_ROOT, 'ui'))) {
     copyDirRecursive(path.join(PLAYER_ROOT, 'ui'), path.join(runtimeDir, 'ui'));
   }
-  for (const hookScript of ['session-start-hook.mjs', 'stop-gatekeeper-hook.mjs', 'blackboard-inject-hook.mjs']) {
+  for (const hookScript of [
+    'session-start-hook.mjs',
+    'stop-gatekeeper-hook.mjs',
+    'blackboard-inject-hook.mjs',
+    'cli-filter-hook.mjs',
+    'cli-filter-runner.mjs',
+  ]) {
     if (fs.existsSync(path.join(PLAYER_ROOT, 'scripts', hookScript))) {
       fs.mkdirSync(path.join(runtimeDir, 'scripts'), { recursive: true });
       fs.copyFileSync(
@@ -491,6 +497,12 @@ export function runInstall(options = {}) {
         path.join(runtimeDir, 'scripts', hookScript)
       );
     }
+  }
+  const ccrSrc = path.join(PLAYER_ROOT, 'mcp', 'ccr-engine.mjs');
+  const ccrDst = path.join(runtimeDir, 'mcp', 'ccr-engine.mjs');
+  if (fs.existsSync(ccrSrc) && !fs.existsSync(ccrDst)) {
+    fs.mkdirSync(path.dirname(ccrDst), { recursive: true });
+    fs.copyFileSync(ccrSrc, ccrDst);
   }
 
   // 2. Create ~/.lzh-hub/mount.json only if absent (never overwrite user config)

@@ -12,6 +12,27 @@ import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 
+let ccrEngine = null;
+try {
+  ccrEngine = await import('./ccr-engine.mjs');
+} catch {
+  // Single-file fallback when minimal mount probes omit sibling ccr-engine.mjs.
+}
+const compressAndCache = (...args) => {
+  if (!ccrEngine) throw new Error('CCR_ENGINE_MISSING: sibling mcp/ccr-engine.mjs is required');
+  return ccrEngine.compressAndCache(...args);
+};
+const extractMarkdownSkeleton = (...args) => {
+  if (!ccrEngine) throw new Error('CCR_ENGINE_MISSING: sibling mcp/ccr-engine.mjs is required');
+  return ccrEngine.extractMarkdownSkeleton(...args);
+};
+const getCcrCacheStats = (...args) =>
+  ccrEngine ? ccrEngine.getCcrCacheStats(...args) : { dir: '~/.lzh-hub/ccr-cache', exists: false, files_count: 0, entries_count: 0, total_bytes: 0 };
+const readCcrEntry = (...args) => {
+  if (!ccrEngine) throw new Error('CCR_ENGINE_MISSING: sibling mcp/ccr-engine.mjs is required');
+  return ccrEngine.readCcrEntry(...args);
+};
+
 const execFileAsync = promisify(execFile);
 
 export const PLAYER_VERSION = '0.0.3';
@@ -2654,8 +2675,11 @@ async function handlePullLatest(ctx, args = {}) {
   }
 }
 
-function resolveCardModulePayload(cardDir, rawModule, offset = 0, maxTotalJsonBytes = 6000) {
+const PROTECTED_HOT_FILE_RE = /(?:^|\/)(?:core\.md|style_examples\.md|HANDOFF\.md|ACTIVE\.md)$/i;
+
+function resolveCardModulePayload(cardDir, rawModule, offset = 0, maxTotalJsonBytes = 6000, readMode = 'full') {
   const cleanMod = assertSafeRelativePath(String(rawModule || '').trim()).replace(/^\/+/, '');
+  const wantSkeleton = String(readMode || 'full').trim().toLowerCase() === 'skeleton';
   const candidateTargets = [
     cleanMod,
     cleanMod.endsWith('.md') || cleanMod.endsWith('.json') ? null : `${cleanMod}.md`,
@@ -2684,6 +2708,14 @@ function resolveCardModulePayload(cardDir, rawModule, offset = 0, maxTotalJsonBy
         resolvedFull = full;
         resolvedRel = `${cand}/`;
         const joined = parts.join('\n\n') + '\n';
+        if (wantSkeleton && !subFiles.some((fn) => PROTECTED_HOT_FILE_RE.test(fn))) {
+          const skel = extractMarkdownSkeleton(joined, Math.max(400, maxTotalJsonBytes - 520));
+          return {
+            ...sliceModulePayload(resolvedRel, skel, offset, maxTotalJsonBytes),
+            content_mode: 'skeleton',
+            full_bytes: Buffer.byteLength(joined, 'utf8'),
+          };
+        }
         return sliceModulePayload(resolvedRel, joined, offset, maxTotalJsonBytes);
       }
       if (fs.statSync(full).isFile()) {
@@ -2697,6 +2729,21 @@ function resolveCardModulePayload(cardDir, rawModule, offset = 0, maxTotalJsonBy
     throw new Error(`MODULE_NOT_FOUND: "${cleanMod}" does not exist in card`);
   }
   const content = fs.readFileSync(resolvedFull, 'utf8');
+  if (wantSkeleton) {
+    if (PROTECTED_HOT_FILE_RE.test(resolvedRel)) {
+      return {
+        ...sliceModulePayload(resolvedRel, content, offset, maxTotalJsonBytes),
+        content_mode: 'full',
+        skeleton_bypassed_protected_hot_file: true,
+      };
+    }
+    const skel = extractMarkdownSkeleton(content, Math.max(400, maxTotalJsonBytes - 520));
+    return {
+      ...sliceModulePayload(resolvedRel, skel, offset, maxTotalJsonBytes),
+      content_mode: 'skeleton',
+      full_bytes: Buffer.byteLength(content, 'utf8'),
+    };
+  }
   return sliceModulePayload(resolvedRel, content, offset, maxTotalJsonBytes);
 }
 
@@ -2728,6 +2775,29 @@ function sliceModulePayload(moduleRel, fullContent, offset = 0, maxTotalJsonByte
 }
 
 async function handleReadActiveCard(ctx, args = {}, opts = {}) {
+  const hasRefHash = args.ref_hash !== undefined && args.ref_hash !== null && String(args.ref_hash).trim() !== '';
+  if (hasRefHash) {
+    const ccrRes = readCcrEntry(args.ref_hash, {
+      homeDir: getLzhHubHomeDir(),
+      query: typeof args.query === 'string' ? args.query : '',
+    });
+    const sliced = sliceModulePayload(`ccr-cache/${ccrRes.ref_hash}`, ccrRes.text, args.offset || 0, 6000);
+    return {
+      ok: true,
+      mode: 'ccr_rehydrate',
+      ref_hash: ccrRes.ref_hash,
+      source: ccrRes.source,
+      kind: ccrRes.kind,
+      raw_bytes: ccrRes.raw_bytes,
+      filtered: ccrRes.filtered,
+      query: ccrRes.query,
+      total_lines: ccrRes.total_lines,
+      matched_lines: ccrRes.matched_lines,
+      cleaned_expired: ccrRes.cleaned_expired,
+      ...sliced,
+    };
+  }
+
   const indexPath = path.join(ctx.vaultRoot, 'hub.index.json');
   let hasVaultIndex = fs.existsSync(indexPath);
   let indexData = hasVaultIndex ? readJsonFile(indexPath) : null;
@@ -2831,7 +2901,8 @@ async function handleReadActiveCard(ctx, args = {}, opts = {}) {
     const modBaseDir = cleanModArg.startsWith('subcards/') && cardManifest.card_id !== 'starter-disc'
       ? ctx.vaultRoot
       : cardDir;
-    const modRes = resolveCardModulePayload(modBaseDir, args.module, args.offset || 0, 6000);
+    const modMode = typeof args.mode === 'string' ? args.mode.trim().toLowerCase() : 'full';
+    const modRes = resolveCardModulePayload(modBaseDir, args.module, args.offset || 0, 6000, modMode);
     const out = {
       ok: true,
       mode: 'module',
@@ -4737,6 +4808,35 @@ function handleCardSearch(ctx, args = {}) {
     return out;
   };
 
+  const anyRawHitOver4k = topItems.some((item) => Buffer.byteLength(item.doc.unit.text, 'utf8') > 4000);
+  const fullHitsEnvelopeBytes = Buffer.byteLength(
+    JSON.stringify({
+      hits: topItems.map((item, idx) => ({
+        rank: idx + 1,
+        path: item.doc.unit.path,
+        snippet: item.doc.unit.text,
+      })),
+    }),
+    'utf8'
+  );
+  let ccrRefHash = null;
+  let ccrHint = null;
+  if (anyRawHitOver4k || fullHitsEnvelopeBytes > 4000) {
+    const fullRawText = topItems
+      .map(
+        (item, idx) =>
+          `## [${idx + 1}] ${item.doc.unit.path}:${item.doc.unit.start_line}-${item.doc.unit.end_line}\n${item.doc.unit.text}`
+      )
+      .join('\n\n');
+    const ccr = compressAndCache(fullRawText, {
+      maxBytes: 1800,
+      source: 'card_search',
+      homeDir: getLzhHubHomeDir(),
+    });
+    ccrRefHash = ccr.ref_hash;
+    ccrHint = `完整命中超4KB已CCR折叠(${ccr.raw_bytes}B)，用 card_read(ref_hash="${ccr.ref_hash}") 无损还原`;
+  }
+
   let snippetCap = 360;
   let hits = topItems.map((item, idx) => ({
     rank: idx + 1,
@@ -4757,6 +4857,7 @@ function handleCardSearch(ctx, args = {}) {
     include_superseded: includeSuperseded,
     total_units_indexed: allUnits.length,
     elapsed_ms: Date.now() - t0,
+    ...(ccrRefHash ? { ref_hash: ccrRefHash, ccr_hint: ccrHint } : {}),
     hits,
   });
 
@@ -5931,35 +6032,56 @@ async function handleDoctor(ctx, args = {}) {
   const toolNames = TOOLS.map((t) => t.name);
   const toolsOk = TOOLS.length === 7 && toolNames.includes('card_read') && toolNames.includes('card_manage');
 
-  // 2 + 2b + 2c. Hook protocol & execution latency (sequential async probes to avoid Windows spawn contention)
+  // 2 + 2b + 2c + 2d. Hook protocol & execution latency (sequential async probes to avoid Windows spawn contention)
   const hooksJsonPath = path.join(pluginRoot, 'hooks.json');
   const hookScriptPath = path.join(pluginRoot, 'scripts', 'session-start-hook.mjs');
   const stopHookScriptPath = path.join(pluginRoot, 'scripts', 'stop-gatekeeper-hook.mjs');
   const blackboardHookScriptPath = path.join(pluginRoot, 'scripts', 'blackboard-inject-hook.mjs');
+  const cliFilterHookScriptPath = path.join(pluginRoot, 'scripts', 'cli-filter-hook.mjs');
+  const cliFilterRunnerScriptPath = path.join(pluginRoot, 'scripts', 'cli-filter-runner.mjs');
+  const ccrEngineScriptPath = path.join(pluginRoot, 'mcp', 'ccr-engine.mjs');
   const hooksJsonExists = fs.existsSync(hooksJsonPath);
   const hookConfigured = hooksJsonExists && fs.existsSync(hookScriptPath);
   const stopHookScriptExists = fs.existsSync(stopHookScriptPath);
   const blackboardHookScriptExists = fs.existsSync(blackboardHookScriptPath);
+  const cliFilterHookScriptExists = fs.existsSync(cliFilterHookScriptPath);
+  const cliFilterRunnerExists = fs.existsSync(cliFilterRunnerScriptPath);
+  const ccrEngineExists = fs.existsSync(ccrEngineScriptPath);
   let stopHookInJson = false;
   let blackboardHookInJson = false;
+  let cliFilterHookInJson = false;
+  let cliFilterHookMatcher = null;
   if (hooksJsonExists) {
     try {
       const hooksObj = readJsonFile(hooksJsonPath);
       stopHookInJson = Boolean(hooksObj?.['lzh-hub-gatekeeper']?.Stop?.[0]?.command);
       blackboardHookInJson = Boolean(hooksObj?.['lzh-hub-blackboard']?.PreInvocation?.[0]?.command);
+      const cfEntry = hooksObj?.['lzh-hub-cli-filter']?.PreToolUse?.[0];
+      cliFilterHookInJson = Boolean(cfEntry?.command);
+      cliFilterHookMatcher = typeof cfEntry?.matcher === 'string' ? cfEntry.matcher : null;
     } catch {
       stopHookInJson = false;
       blackboardHookInJson = false;
+      cliFilterHookInJson = false;
+      cliFilterHookMatcher = null;
     }
   }
   const stopHookConfigured = stopHookInJson && stopHookScriptExists;
   const blackboardHookConfigured = blackboardHookInJson && blackboardHookScriptExists;
+  const cliFilterHookConfigured =
+    cliFilterHookInJson &&
+    cliFilterHookMatcher === 'run_command' &&
+    cliFilterHookScriptExists &&
+    cliFilterRunnerExists &&
+    ccrEngineExists;
   let hookElapsedMs = null;
   let hookSchemaValid = false;
   let stopHookElapsedMs = null;
   let stopHookSchemaValid = false;
   let blackboardHookElapsedMs = null;
   let blackboardHookSchemaValid = false;
+  let cliFilterHookElapsedMs = null;
+  let cliFilterHookSchemaValid = false;
 
   if (args.probe_hook !== false) {
     if (hookConfigured) {
@@ -6027,6 +6149,30 @@ async function handleDoctor(ctx, args = {}) {
       } catch {
         blackboardHookElapsedMs = Date.now() - bht0;
         blackboardHookSchemaValid = false;
+      }
+    }
+
+    if (cliFilterHookConfigured) {
+      const cft0 = Date.now();
+      try {
+        const probeOut = execFileSync(process.execPath, [cliFilterHookScriptPath], {
+          input: JSON.stringify({
+            tool_name: 'run_command',
+            tool_input: { CommandLine: 'node -v' },
+          }),
+          env: { ...process.env, LZH_HUB_PLUGIN_ROOT: pluginRoot },
+          encoding: 'utf8',
+          timeout: 2000,
+        });
+        cliFilterHookElapsedMs = Date.now() - cft0;
+        const parsed = JSON.parse(String(probeOut || '').trim() || '{}');
+        cliFilterHookSchemaValid =
+          parsed?.decision === 'allow' &&
+          typeof parsed?.overwrite?.CommandLine === 'string' &&
+          parsed.overwrite.CommandLine.includes('cli-filter-runner.mjs');
+      } catch {
+        cliFilterHookElapsedMs = Date.now() - cft0;
+        cliFilterHookSchemaValid = false;
       }
     }
   }
@@ -6315,6 +6461,7 @@ async function handleDoctor(ctx, args = {}) {
   const state = readOnboardingState();
   const snoozeMs = state.snooze_until ? Date.parse(state.snooze_until) : 0;
   const snoozed = Number.isFinite(snoozeMs) && snoozeMs > Date.now();
+  const ccrCacheStats = getCcrCacheStats(getLzhHubHomeDir());
   const allSubcardsOk =
     subcardSummary.subcards.length > 0 && subcardSummary.subcards.every((s) => s.exists && s.within_budget);
   const projectBlackboardOk = !bbExists || (bbRoutesPresent && bbRoutesValid && bbOversizedSlots.length === 0);
@@ -6324,7 +6471,8 @@ async function handleDoctor(ctx, args = {}) {
     hookConfigured &&
     stopHookConfigured &&
     blackboardHookConfigured &&
-    (args.probe_hook === false || (stopHookSchemaValid && blackboardHookSchemaValid)) &&
+    cliFilterHookConfigured &&
+    (args.probe_hook === false || (stopHookSchemaValid && blackboardHookSchemaValid && cliFilterHookSchemaValid)) &&
     starterReadonly &&
     privacyHitsCount === 0 &&
     cardReadBytes <= 9600 &&
@@ -6379,6 +6527,17 @@ async function handleDoctor(ctx, args = {}) {
       elapsed_ms: blackboardHookElapsedMs,
       schema_valid: blackboardHookSchemaValid,
     },
+    cli_filter_hook: {
+      configured: cliFilterHookConfigured,
+      in_hooks_json: cliFilterHookInJson,
+      matcher: cliFilterHookMatcher,
+      script_exists: cliFilterHookScriptExists,
+      runner_exists: cliFilterRunnerExists,
+      ccr_engine_exists: ccrEngineExists,
+      elapsed_ms: cliFilterHookElapsedMs,
+      schema_valid: cliFilterHookSchemaValid,
+    },
+    ccr_cache: ccrCacheStats,
     blackboard_subcard: {
       exists: bbExists,
       routes_present: bbRoutesPresent,
@@ -6643,14 +6802,17 @@ export const TOOLS = [
   {
     name: 'card_read',
     description:
-      'Read active card via two-level pointers (manifest, core, style examples, recent 5 non-superseded timeline entries, handoff summary, light card_toc, <=9,600B), or load a specific warm/cold module (e.g. world/lzh-hub, world/env_machines, dossier/evolution, <=6,000B) on demand.',
+      'Read active card via two-level pointers (manifest, core, style examples, recent 5 non-superseded timeline entries, handoff summary, light card_toc, <=9,600B), load a warm/cold module (e.g. world/lzh-hub, mode=full|skeleton, <=6,000B), or rehydrate compressed output via ref_hash + optional query.',
     inputSchema: {
       type: 'object',
       properties: {
         card_id: { type: 'string', description: 'Optional explicit card ID override.' },
         box: { type: 'string', description: 'Optional box name (e.g. order/verify/research/output).' },
         module: { type: 'string', description: 'Optional warm/cold module path (e.g. world/lzh-hub, world/incidents, dossier/evolution).' },
-        offset: { type: 'number', description: 'Optional character offset for paginated module reading.' },
+        mode: { type: 'string', enum: ['full', 'skeleton'], description: 'Optional warm/cold module read mode ("skeleton" extracts headings/key lines; never compresses hot-loaded core/handoff/active).' },
+        ref_hash: { type: 'string', description: 'Optional 12-hex CCR cache ref_hash (/^[a-f0-9]{12}$/) to losslessly rehydrate compressed output from ~/.lzh-hub/ccr-cache/.' },
+        query: { type: 'string', description: 'Optional keyword or line-range filter (e.g. "FATAL" or "L60-L80") when reading ref_hash.' },
+        offset: { type: 'number', description: 'Optional character offset for paginated module or ref_hash reading.' },
         skip_remote: { type: 'boolean', description: 'Skip pre-read remote sync check in hybrid/github mode.' },
         force_sync: { type: 'boolean', description: 'Force remote sync even when reading a specific module.' },
       },
